@@ -7,7 +7,15 @@ import { makeLayout, pageRect, MAX_PAGINAS } from './pages.js';
 // grava uma imagem (Blob/dataURL) como arquivo no servidor e devolve a URL /assets/...
 export async function uploadAsset(data) {
   const blob = typeof data === 'string' ? await (await fetch(data)).blob() : data;
-  const r = await wfetch('/api/assets', { method: 'POST', headers: { 'Content-Type': blob.type || 'application/octet-stream' }, body: blob });
+  // a imagem tem o nome do conteúdo (mandar de novo grava o mesmo arquivo): uma falha de rede passageira tenta outra vez
+  const enviar = () => wfetch('/api/assets', { method: 'POST', headers: { 'Content-Type': blob.type || 'application/octet-stream' }, body: blob });
+  let r;
+  // (globalThis.gizSemNovaTentativa: só nos testes, para provar que a conexão não falha sem esta rede de segurança)
+  for (const espera of globalThis.gizSemNovaTentativa ? [null] : [500, 1500, null]) {
+    try { r = await enviar(); if (r.status !== 503 || espera === null) break; }
+    catch (e) { if (espera === null) throw e; }
+    await new Promise(ok => setTimeout(ok, espera));
+  }
   const j = await r.json();
   if (!r.ok) throw new Error(j.erro || 'Falha ao guardar imagem');
   return j.url;

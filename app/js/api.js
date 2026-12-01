@@ -150,8 +150,38 @@ export async function setBoardFolder(id, folder) {
   const r = await wfetch('/api/folder/' + id, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folder: folder || '' }),
   });
-  if (!r.ok) throw new Error('Falha ao mover o quadro');
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erro || 'Falha ao mover o quadro');
   return (await r.json()).folder || '';
+}
+
+// pastas dentro de pastas (01/12/2026): renomear ou mover uma pasta leva tudo o que tem dentro; devolve
+// [[id, pasta de antes], ...] para o Desfazer. `vazias`: as pastas vazias conhecidas (o servidor confere os níveis)
+async function pedirPasta(url, corpo) {
+  const r = await wfetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corpo) });
+  const j = await r.json().catch(() => ({}));
+  return { r, j };
+}
+export async function moverPasta(de, para, vazias = []) {
+  const { r, j } = await pedirPasta('/api/pasta/mover', { de, para, vazias });
+  if (!r.ok) throw new Error(j.erro || 'Não foi possível mover a pasta');
+  return j.movidos || [];
+}
+export async function pastaParaLixeira(caminho, vazias, aparencia) {
+  const { r, j } = await pedirPasta('/api/pasta/lixeira', { caminho, vazias, aparencia });
+  if (!r.ok) throw new Error(j.erro || 'Não foi possível mandar a pasta para a lixeira');
+  return j;
+}
+export async function listarPastasNaLixeira() {
+  const r = await fetch('/api/lixeira/pastas');
+  if (!r.ok) throw new Error('Falha ao abrir a lixeira');
+  return r.json();
+}
+// {existe: true} quando o caminho voltou a existir e falta a confirmação para juntar
+export async function restaurarPasta(grupo, juntar = false, existeNaGaleria = false) {
+  const { r, j } = await pedirPasta('/api/lixeira/restaurar-pasta', { grupo, juntar, existe_na_galeria: existeNaGaleria });
+  if (r.status === 409 && j.existe) return j;
+  if (!r.ok) throw new Error(j.erro || 'Não foi possível restaurar a pasta');
+  return j;
 }
 
 // renomeia sem reenviar o quadro e sem mudar a revisão (um quadro aberto em outra janela não entra em conflito)

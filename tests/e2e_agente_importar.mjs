@@ -94,8 +94,10 @@ try {
     '--no-default-browser-check', '--window-size=1600,900', 'about:blank'], { stdio: 'ignore' }));
   let alvo; for (let t = 0; t < 100 && !alvo; t++) { try { alvo = (await (await fetch(`http://127.0.0.1:${porta}/json/list`)).json()).find(x => x.type === 'page'); } catch { await espera(150); } }
   const ws = new WebSocket(alvo.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  let n = 0; const pc = new Map(), erros = [];
+  let n = 0, pdfsFalhados = 0; const pc = new Map(), erros = [];
   ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id && pc.has(m.id)) { pc.get(m.id)(m); pc.delete(m.id); return; }
+    // 01/12/2026: a leitura do PDF do agente cai na rede ("Failed to fetch"), como no PC do professor
+    if (m.method === 'Fetch.requestPaused') { pdfsFalhados++; cdp('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'Failed' }); return; }
     if (m.method === 'Runtime.exceptionThrown') erros.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text); };
   const cdp = (method, params = {}) => { const id = ++n; ws.send(JSON.stringify({ id, method, params })); return new Promise(res => pc.set(id, m => res(m.result))); };
   const avaliar = async e => (await cdp('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }))?.result?.value;
@@ -108,6 +110,18 @@ try {
   await ate(`window.__lousa?.S?.id === ${JSON.stringify(bid)}`, 20000);
   await avaliar(`location.hash = '#/'`); await espera(2500);
   conferir('fechar o quadro antes de terminar: nada se perde (o PDF continua pendente)', disco().items.some(i => i.gera === 'pdf'));
+
+  console.log('A leitura do PDF falha na rede (aviso "Failed to fetch" do PC do professor, 01/12/2026)');
+  await cdp('Fetch.enable', { patterns: [{ urlPattern: '*/api/pdf-pendente/*', requestStage: 'Request' }] });
+  await cdp('Page.navigate', { url: `${BASE}/#/b/${bid}` });
+  await ate(`window.__lousa?.S?.id === ${JSON.stringify(bid)}`, 20000);
+  const avisoFalha = await ate(`(() => { const t = document.getElementById('toast'); return !t.hidden && t.textContent.includes('agente de IA'); })()`, 20000)
+    && await avaliar(`document.getElementById('toast').textContent`);
+  conferir('a página tenta de novo antes de desistir', pdfsFalhados >= 3, String(pdfsFalhados));
+  conferir('o aviso não mostra o erro cru do navegador e diz o que fazer', !!avisoFalha && !/Failed to fetch/i.test(avisoFalha) && /feche este quadro e abra de novo/.test(avisoFalha), String(avisoFalha));
+  conferir('e o pendente fica no quadro para a próxima abertura', disco().items.some(i => i.gera === 'pdf') && readdirSync(join(DADOS, 'agente-pdf')).length === 1);
+  await cdp('Fetch.disable');
+  await avaliar(`location.hash = '#/'`); await espera(1500);
   await cdp('Page.navigate', { url: `${BASE}/#/b/${bid}` });
   await ate(`window.__lousa?.S?.id === ${JSON.stringify(bid)}`, 20000);
   const viuAviso = await ate(`!!document.querySelector('.pdf-agente-aviso') || window.__lousa.S.board.layout.count === 2`, 8000);

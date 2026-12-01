@@ -1,5 +1,22 @@
 # Histórico de versões
 
+## 1.21.1 (01/12/2026)
+Pastas dentro de pastas e correções do retorno da 1.21.0.
+- **Pastas dentro de pastas:** na galeria, "Nova pasta" cria uma pasta dentro da que está aberta (até 5 níveis). O
+  caminho no alto (Todos os quadros › Física › 2026) volta a qualquer nível com um toque e também recebe quadros e
+  pastas arrastados. O cartão de uma pasta se arrasta como o de um quadro (mouse, caneta ou dedo) e leva tudo o que tem
+  dentro, com Desfazer. No … da pasta: Renomear, Mover para a pasta… (mostra a árvore), Remover a pasta (o que tem dentro
+  sobe um nível) e Mandar a pasta para a lixeira: na Lixeira, "Restaurar a pasta" devolve tudo ao mesmo lugar. O cartão
+  conta os quadros das pastas de dentro, e a pesquisa mostra o caminho. As pastas que você já tinha continuam iguais.
+  Os agentes de IA também usam o caminho ("Física/2026").
+- **Correção:** ao abrir pela primeira vez um quadro com um PDF grande que a IA importou (centenas de páginas), podia
+  aparecer "Não foi possível desenhar o PDF do agente de IA: Failed to fetch". O programa abria uma conexão para cada
+  página enviada, e com centenas delas o Windows às vezes recusava uma. Agora as conexões são reaproveitadas. Se o
+  arquivo estiver preso pelo OneDrive ou pelo antivírus, o programa tenta de novo e, se não der, o aviso diz o que fazer;
+  nada se perde.
+- **Correção:** fechar o Giz Livre com os agentes de IA ligados demorava 15 segundos a mais para terminar (e reabrir
+  logo em seguida podia encontrar o programa antigo ainda saindo). Agora fecha na hora.
+
 ## 1.21.0 (30/11/2026)
 Agentes de IA bem mais capazes, arrastar quadros para as pastas, importar imagens, cadeado e correções.
 - **Agentes de IA (experimental):** nível 4 novo, "Editar, apagar e trabalhar no quadro aberto". No quadro aberto, o que

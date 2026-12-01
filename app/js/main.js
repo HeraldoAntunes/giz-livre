@@ -1,6 +1,6 @@
 // Giz Livre — © 2026 Heraldo Antunes — Licença MIT (ver LICENSE)
 // Galeria de quadros + navegação (#/ = galeria, #/p/<pasta> = pasta da galeria, #/b/<id> = quadro)
-import { listBoards, loadBoard, saveBoard, deleteBoard, setBoardFolder, renameBoard, listTrash, restoreTrash, newId, emptyBoard, autoTitle, download, safeName, readImageFile, initSession, serverInfo, wfetch, sessionLost, temSessao, tokenHeader, listarMarcadores, mudarMarcadores } from './api.js';
+import { listBoards, loadBoard, saveBoard, deleteBoard, setBoardFolder, renameBoard, listTrash, restoreTrash, moverPasta, pastaParaLixeira, listarPastasNaLixeira, restaurarPasta, newId, emptyBoard, autoTitle, download, safeName, readImageFile, initSession, serverInfo, wfetch, sessionLost, temSessao, tokenHeader, listarMarcadores, mudarMarcadores } from './api.js';
 import { initEditor, openBoard, closeBoard, tabletCfg, saveTabletCfg, openBoardId, temPendente, inserirForma, flush, irParaMarcador, aplicarMudancaDaIA } from './editor.js';
 import * as MK from './marcadores.js';
 import * as NT from './notas.js';
@@ -19,16 +19,19 @@ import { svgDataUrl } from './library.js';
 
 const $ = id => document.getElementById(id);
 let boards = [];
-let curFolder = '';   // pasta aberta na galeria ('' = raiz). Pastas são só o campo `folder` de cada quadro
+let curFolder = '';   // pasta aberta na galeria ('' = raiz). Pastas são só o campo `folder` de cada quadro, um caminho
+                      // com "/" entre os níveis desde as pastas dentro de pastas (01/12/2026)
 let view = 'grid';    // 'grid' (quadros e pastas) ou 'trash' (lixeira)
 let trash = [];       // itens da lixeira (GET /api/lixeira)
+let trashPastas = [];  // pastas inteiras na lixeira (GET /api/lixeira/pastas)
+let trashGrupo = '';  // a pasta da lixeira aberta ("Ver os quadros"), '' = a lixeira toda
 // Pastas vazias persistem no perfil local, separadas por pasta de dados do servidor.
 const extraFolders = new Set();
 const foldersKey = () => 'lousa.folders:' + (serverInfo().dados || 'default');
 function loadExtraFolders() {
   try {
     const names = JSON.parse(localStorage.getItem(foldersKey()) || '[]');
-    if (Array.isArray(names)) for (const name of names) if (typeof name === 'string' && cleanFolder(name)) extraFolders.add(cleanFolder(name));
+    if (Array.isArray(names)) for (const name of names) if (typeof name === 'string' && cleanCaminho(name)) extraFolders.add(cleanCaminho(name));
   } catch {}
 }
 function saveExtraFolders() {
@@ -63,7 +66,16 @@ const PASTA_ICONES = {
 const pastasCfg = () => lerJson('lousa.pastas', {});
 const aparenciaPasta = nome => pastasCfg()[nome] || {};
 function mudarPasta(nome, o) { const c = pastasCfg(); if (o) c[nome] = { ...c[nome], ...o }; else delete c[nome]; gravarJson('lousa.pastas', c); }
-function renomearAparencia(de, para) { const c = pastasCfg(); if (c[de]) { c[para] = c[de]; delete c[de]; gravarJson('lousa.pastas', c); } }
+// renomear ou mover uma pasta leva a cor e o ícone dela e das de dentro; numa junção, fica a aparência de quem já estava lá
+function renomearAparencia(de, para) {
+  const c = pastasCfg();
+  for (const k of Object.keys(c)) if (dentroDe(k, de)) { const novo = para + k.slice(de.length); if (!c[novo]) c[novo] = c[k]; delete c[k]; }
+  gravarJson('lousa.pastas', c);
+}
+function renomearVazias(de, para) {
+  for (const e of [...extraFolders]) if (dentroDe(e, de)) { extraFolders.delete(e); const novo = para ? para + e.slice(de.length) : e.slice(de.length + 1); if (novo) extraFolders.add(novo); }
+  saveExtraFolders();
+}
 const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
 function iconePasta(nome) {
   const a = aparenciaPasta(nome), cor = PASTA_CORES.includes(a.cor) ? a.cor : null;
@@ -82,7 +94,7 @@ function exibirPop(anchor) {
 // cor e ícone de uma pasta
 function aparenciaPop(anchor, nome) {
   const a = aparenciaPasta(nome);
-  showPop(anchor, `<h4>Cor e ícone de "${esc(nome)}"</h4>
+  showPop(anchor, `<h4>Cor e ícone de "${esc(nomeDaPasta(nome))}"</h4>
     <div class="swatches">${PASTA_CORES.map(c => `<button class="sw${c === a.cor ? ' on' : ''}" data-c="${c}" style="background:${c}" aria-label="Cor ${c}"></button>`).join('')}</div>
     <div class="g-icones">${[['', 'Pasta', ICON_FOLDER], ...Object.entries(PASTA_ICONES).map(([k, [n, s]]) => [k, n, s])].map(([k, n, s]) =>
       `<button class="ib${(a.icone || '') === k ? ' on' : ''}" data-i="${k}" title="${n}" aria-label="${n}">${s}</button>`).join('')}</div>
@@ -96,20 +108,52 @@ function aparenciaPop(anchor, nome) {
 const folderHash = f => f ? '#/p/' + encodeURIComponent(f) : '#/';
 const byName = (a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' });
 const ICON_FOLDER = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 015.5 5h3.4l2.2 2.2h7.4A2.5 2.5 0 0121 9.7v6.8a2.5 2.5 0 01-2.5 2.5h-13A2.5 2.5 0 013 16.5z"/><path d="M3 10h18"/></svg>';
-// pastas existentes: [{name, n, updated}], em ordem alfabética
+// ---- pastas dentro de pastas (01/12/2026) ----
+// O caminho é o texto `folder` do quadro, com "/" entre os níveis ("Física/2026/Turma A"); as pastas de cima existem
+// enquanto houver algo dentro. Até 5 níveis e 80 caracteres por nome (o servidor confere a mesma regra).
+const PASTA_NIVEIS = 5;
+const nivelPasta = p => p ? p.split('/').length : 0;
+const maePasta = p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+const nomeDaPasta = p => p.slice(p.lastIndexOf('/') + 1);
+const dentroDe = (p, de) => !!de && (p === de || String(p).startsWith(de + '/'));
+const juntarPasta = (mae, nome) => mae ? mae + '/' + nome : nome;
+const mostrarCaminho = p => String(p || '').split('/').join(' › ');
+// pastas existentes (as de cima de cada caminho também): [{name (o caminho), n (quadros nela), total (com as de
+// dentro), sub (pastas logo abaixo), updated}], em ordem alfabética
 function folderList() {
   const m = new Map();
+  const pega = name => { let f = m.get(name); if (!f) m.set(name, f = { name, n: 0, total: 0, sub: 0, updated: 0 }); return f; };
+  const comMaes = (p, fn) => { const partes = p.split('/'); for (let i = 1; i <= partes.length; i++) fn(pega(partes.slice(0, i).join('/')), i === partes.length); };
   for (const b of boards) {
     if (!b.folder) continue;
-    const f = m.get(b.folder) || { name: b.folder, n: 0, updated: 0 };
-    f.n++; f.updated = Math.max(f.updated, b.updated);
-    m.set(b.folder, f);
+    comMaes(b.folder, (f, ela) => { f.total++; f.updated = Math.max(f.updated, b.updated); if (ela) f.n++; });
   }
-  for (const name of extraFolders) if (!m.has(name)) m.set(name, { name, n: 0, updated: 0 });
+  for (const name of extraFolders) comMaes(name, () => {});
+  for (const f of m.values()) { const mae = maePasta(f.name); if (mae && m.has(mae)) m.get(mae).sub++; }
   return [...m.values()].sort((a, b) => byName(a.name, b.name));
 }
-// mesmo critério do servidor (nome_pasta): sem caracteres de controle, espaços simples, até 80 caracteres
+const pastaExiste = p => folderList().some(f => f.name === p);
+// quantos níveis a pasta ocupa, contando ela e as de dentro (para o limite de 5)
+const alturaPasta = de => Math.max(1, ...folderList().filter(f => dentroDe(f.name, de)).map(f => nivelPasta(f.name) - nivelPasta(de) + 1));
+// um nome de pasta (mesmo critério do servidor, nome_pasta): sem caracteres de controle, espaços simples, até 80
 const cleanFolder = s => String(s || '').replace(/[\u0000-\u001f\u007f]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+// um caminho guardado (leitura tolerante, como o servidor): partes vazias, "." e ".." nunca ficam
+const cleanCaminho = s => String(s || '').split('/').map(cleanFolder).filter(p => p && p !== '.' && p !== '..').join('/');
+// nome novo digitado pelo professor: "/" separa níveis, então não vale dentro de um nome
+function nomeNovoDePasta(t) {
+  const n = cleanFolder(t);
+  if (!n) return '';
+  if (n.includes('/') || n === '.' || n === '..') { toast('O nome da pasta não pode ter "/" nem ser "." ou "..".', 'grave'); return ''; }
+  return n;
+}
+// D6: o aviso diz quantos níveis sobram e não mexe em nada
+function cabeNaPasta(mae, altura = 1) {
+  const sobram = PASTA_NIVEIS - nivelPasta(mae);
+  if (altura <= sobram) return true;
+  toast(sobram <= 0 ? `Aqui já são ${PASTA_NIVEIS} níveis de pastas, o máximo: não cabe outra pasta dentro. Nada foi mudado.`
+    : `Não cabe: ${altura === 1 ? 'a pasta' : `esta pasta tem ${altura} níveis com as de dentro, e`} ali só sobra${sobram === 1 ? '' : 'm'} ${sobram} nív${sobram === 1 ? 'el' : 'eis'} (o máximo são ${PASTA_NIVEIS}). Nada foi mudado.`, 'grave');
+  return false;
+}
 
 const fmt = ms => {
   const d = new Date(ms), p = n => String(n).padStart(2, '0');
@@ -153,16 +197,25 @@ function avisarGaleriaPronta() {
 const boardCard = (b, showFolder) => `
       <div class="card" data-id="${esc(b.id)}">
         <div class="thumb"${b.thumb === false ? '' : ` style="background-image:url('/thumbs/${esc(b.id)}.png?t=${+b.updated || 0}')"`}></div>
-        <div class="meta"><div class="t">${esc(b.title)}</div><div class="d">${showFolder && b.folder ? `<span class="g-inf">${esc(b.folder)}</span> · ` : ''}Editado: ${fmt(b.updated)}${b.criado_por === 'agente' ? ' · <span class="g-inf" title="Criado por um agente de IA">agente de IA</span>' : ''}</div></div>
+        <div class="meta"><div class="t">${esc(b.title)}</div><div class="d">${showFolder && b.folder ? `<span class="g-inf">${esc(mostrarCaminho(b.folder))}</span> · ` : ''}Editado: ${fmt(b.updated)}${b.criado_por === 'agente' ? ' · <span class="g-inf" title="Criado por um agente de IA">agente de IA</span>' : ''}</div></div>
         <button class="dots" title="Mais opções" aria-label="Mais opções">${ICON.more}</button>
       </div>`;
 
 function openFolder(name) { $('gSearch').value = ''; location.hash = folderHash(name); }
 
-// "← Todos os quadros": volta à lista principal e limpa a pesquisa
-const backNav = (where, note = '') => `<nav class="g-path" aria-label="Caminho">
-      <a href="#/" class="btn g-back">${ICON.back}<span>Todos os quadros</span></a>${where ? `<span class="g-path-sep">›</span><b>${esc(where)}</b>` : ''}
+// "← Todos os quadros" e o caminho até a pasta aberta (Início › A › B): cada nível de cima é um link e também um
+// lugar para soltar um quadro ou uma pasta arrastados. `caminho`: a pasta aberta; `where`: outro rótulo (Lixeira)
+const backNav = (where, note = '', caminho = '') => {
+  const partes = caminho ? caminho.split('/') : [];
+  const trilha = partes.map((n, i) => {
+    const p = partes.slice(0, i + 1).join('/');
+    return `<span class="g-path-sep">›</span>${i < partes.length - 1
+      ? `<a href="${folderHash(p)}" class="g-crumb" data-folder="${esc(p)}">${esc(n)}</a>` : `<b class="g-crumb" data-folder="${esc(p)}">${esc(n)}</b>`}`;
+  }).join('');
+  return `<nav class="g-path" aria-label="Caminho">
+      <a href="#/" class="btn g-back" data-folder="">${ICON.back}<span>Todos os quadros</span></a>${trilha}${where ? `<span class="g-path-sep">›</span><b>${esc(where)}</b>` : ''}
       ${note ? `<span class="g-path-note">${note}</span>` : ''}</nav>`;
+};
 function bindBack() {
   const a = $('gGrid').querySelector('.g-back');
   if (a) a.onclick = e => {
@@ -199,26 +252,28 @@ function renderGrid() {
   const q = plain($('gSearch').value.trim());
   const order = $('gSort').value;
   const folders = folderList();
-  // com pesquisa: procura em todas as pastas (no título e no nome da pasta); sem pesquisa: só o nível aberto
+  // com pesquisa: procura em todas as pastas (no título e no caminho da pasta); sem pesquisa: só o nível aberto
   const list = boards.filter(b => q ? plain(b.title).includes(q) || plain(b.folder).includes(q) : (b.folder || '') === curFolder)
     .sort((a, b) => order === 'name' ? byName(a.title, b.title) : b.updated - a.updated);
-  const showFolders = q ? folders.filter(f => plain(f.name).includes(q)) : curFolder ? [] : folders;
-  const path = curFolder || q ? backNav(curFolder, q ? 'pesquisa em todas as pastas' : '') : '';
+  // as pastas logo abaixo da aberta; na pesquisa, as de qualquer nível cujo nome bate
+  const showFolders = q ? folders.filter(f => plain(nomeDaPasta(f.name)).includes(q)) : folders.filter(f => maePasta(f.name) === curFolder);
+  const path = curFolder || q ? backNav('', q ? 'pesquisa em todas as pastas' : '', q ? '' : curFolder) : '';
+  const conta = f => `${f.total} quadro${f.total === 1 ? '' : 's'}${f.sub ? ` · ${f.sub} pasta${f.sub === 1 ? '' : 's'}` : ''}`;
   const fcards = showFolders.length ? `<div class="g-folders">${showFolders.map(f => `
       <div class="fcard" data-folder="${esc(f.name)}" tabindex="0" title="Abrir a pasta">
         ${iconePasta(f.name)}
-        <span class="fmeta"><span class="t">${esc(f.name)}</span><span class="d">${f.n} quadro${f.n === 1 ? '' : 's'}</span></span>
+        <span class="fmeta"><span class="t">${esc(nomeDaPasta(f.name))}</span><span class="d">${q && maePasta(f.name) ? `<span class="g-inf">${esc(mostrarCaminho(maePasta(f.name)))}</span> · ` : ''}${conta(f)}</span></span>
         <button class="dots" title="Opções da pasta" aria-label="Opções da pasta">${ICON.more}</button>
       </div>`).join('')}</div>` : '';
   const fora = curFolder ? boards.filter(b => (b.folder || '') !== curFolder).length : 0;
   const empty = list.length ? '' : q ? (showFolders.length ? '' : '<div class="g-empty">Nenhum quadro com esse nome.</div>')
-    : curFolder ? `<div class="g-empty">Pasta vazia. Em "Todos os quadros", arraste um quadro até o cartão desta pasta, ou use o ⋯ do quadro (Mover para pasta…)${fora ? ', ou escolha agora:' : '.'}
+    : curFolder && showFolders.length ? '' : curFolder ? `<div class="g-empty">Pasta vazia. Em "Todos os quadros", arraste um quadro até o cartão desta pasta, ou use o ⋯ do quadro (Mover para pasta…)${fora ? ', ou escolha agora:' : '.'}
         ${fora ? `<div><button class="btn primary" id="gPick">${ICON_FOLDER} Escolher quadros…</button></div>` : ''}</div>` : '';
   const gal = galCfg();
   $('gGrid').dataset.tam = TAMANHOS_CARTAO.some(([k]) => k === gal.tam) ? gal.tam : 'M';
   $('gGrid').removeAttribute('aria-busy');
   $('gGrid').innerHTML = `${q || curFolder ? '' : faixaDasAreas()}${q || curFolder || !gal.vitrine ? '' : vitrineFormas()}${path}${fcards}
-    ${fcards && !q ? '<div class="g-sec">Quadros sem pasta</div>' : ''}
+    ${fcards && !q ? `<div class="g-sec">${curFolder ? 'Quadros desta pasta' : 'Quadros sem pasta'}</div>` : ''}
     <div class="card new" id="gNew"><div class="plus">${ICON.plus}</div>${curFolder ? 'Criar quadro nesta pasta' : 'Criar novo quadro'}</div>
     ${list.map(b => boardCard(b, !!q)).join('')}
     ${empty}`;
@@ -235,7 +290,7 @@ function renderGrid() {
   if ($('gPick')) $('gPick').onclick = () => pickBoards(curFolder);
   $('gGrid').querySelectorAll('.fcard').forEach(c => {
     const name = c.dataset.folder;
-    c.onclick = e => { if (!e.target.closest('.dots')) openFolder(name); };
+    c.onclick = e => { if (!e.target.closest('.dots') && !c.dataset.semClique) openFolder(name); };
     c.onkeydown = e => { if (e.key === 'Enter' && e.target === c) openFolder(name); };
     c.setAttribute('role', 'button');
     c.querySelector('.dots').onclick = e => { e.stopPropagation(); folderMenu(e.currentTarget, name); };
@@ -263,6 +318,7 @@ function renderGrid() {
     c.onkeydown = e => { if (e.key === 'Enter' && e.target === c) location.hash = '#/b/' + c.dataset.id; };   // Enter no botão … abre o menu
   });
   ligarArrastoQuadros();
+  ligarArrastoPastas();
   syncSelecao();
 }
 const refresh = () => view === 'trash' ? showTrash() : showGallery(curFolder);
@@ -311,10 +367,12 @@ function fantasmaDoCartao(c, n) {
   return { el: f, w };
 }
 
+// onde se solta: o cartão de uma pasta, "Todos os quadros" ou um nível do caminho no alto (data-folder = o caminho)
+const alvoEm = (x, y) => document.elementFromPoint(x, y)?.closest('#gGrid .fcard[data-folder], #gGrid .g-back, #gGrid .g-crumb[data-folder]');
+const limparAlvo = () => $('gGrid').querySelectorAll('.alvo').forEach(x => x.classList.remove('alvo'));
+
 function ligarArrastoQuadros() {
   const grid = $('gGrid');
-  const alvoEm = (x, y) => document.elementFromPoint(x, y)?.closest('#gGrid .fcard[data-folder], #gGrid .g-back');
-  const limparAlvo = () => grid.querySelectorAll('.alvo').forEach(x => x.classList.remove('alvo'));
   grid.querySelectorAll('.card[data-id]').forEach(c => {
     // o menu de toque longo do navegador não aparece: segurar o dedo é selecionar ou arrastar
     c.addEventListener('contextmenu', ev => { if (ev.pointerType && ev.pointerType !== 'mouse') ev.preventDefault(); });
@@ -356,20 +414,95 @@ function ligarArrastoQuadros() {
         semClique(c);
         if (ev.type !== 'pointerup') return;
         const sob = alvoEm(ev.clientX, ev.clientY);
-        if (sob) moverComDesfazer(ids, sob.classList.contains('g-back') ? '' : sob.dataset.folder).catch(err => toast(err.message, 'grave'));
+        if (sob) moverComDesfazer(ids, sob.dataset.folder || '').catch(err => toast(err.message, 'grave'));
       };
       addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', fim); addEventListener('pointercancel', fim);
     });
   });
 }
 
-// "Nova pasta": pede o nome e abre a pasta (vazia até receber quadros)
+// pastas dentro de pastas: o cartão de uma pasta também se arrasta (mouse e caneta depois de alguns pixels, o dedo depois
+// de segurar parado) até outra pasta, "Todos os quadros" ou um nível do caminho, e leva tudo o que tem dentro
+function ligarArrastoPastas() {
+  const grid = $('gGrid');
+  grid.querySelectorAll('.fcard[data-folder]').forEach(c => {
+    c.addEventListener('contextmenu', ev => { if (ev.pointerType && ev.pointerType !== 'mouse') ev.preventDefault(); });
+    c.addEventListener('pointerdown', e => {
+      if (e.button > 0 || e.target.closest('.dots') || !e.isPrimary) return;
+      const de = c.dataset.folder, x0 = e.clientX, y0 = e.clientY, dedo = e.pointerType === 'touch';
+      let fantasma = null, armado = !dedo;
+      const relogio = e.pointerType !== 'mouse' ? setTimeout(() => { armado = true; c.classList.add('segurado'); }, SEGURAR_MS) : 0;
+      const semRolar = ev => { if (armado && dedo) ev.preventDefault(); };
+      c.addEventListener('touchmove', semRolar, { passive: false });
+      const move = ev => {
+        if (ev.pointerId !== e.pointerId) return;
+        if (!fantasma) {
+          if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < LIMIAR_ARRASTO) return;
+          if (!armado) return fim(ev, true);
+          clearTimeout(relogio); c.classList.remove('segurado');
+          try { c.setPointerCapture(ev.pointerId); } catch {}
+          fantasma = fantasmaDoCartao(c, 1);
+          grid.classList.add('arrastando');
+        }
+        ev.preventDefault();
+        fantasma.el.style.left = (ev.clientX - fantasma.w / 2) + 'px'; fantasma.el.style.top = (ev.clientY - 24) + 'px';
+        limparAlvo();
+        const sob = alvoEm(ev.clientX, ev.clientY);
+        if (sob && sob !== c && !dentroDe(sob.dataset.folder || '', de)) sob.classList.add('alvo');
+      };
+      const fim = (ev, cancelado = false) => {
+        if (ev.pointerId !== e.pointerId) return;
+        clearTimeout(relogio); c.classList.remove('segurado');
+        removeEventListener('pointermove', move); removeEventListener('pointerup', fim); removeEventListener('pointercancel', fim);
+        c.removeEventListener('touchmove', semRolar);
+        if (!fantasma) return;
+        fantasma.el.remove(); grid.classList.remove('arrastando'); limparAlvo();
+        semClique(c);
+        if (ev.type !== 'pointerup' || cancelado) return;
+        const sob = alvoEm(ev.clientX, ev.clientY);
+        if (sob && sob !== c) moverPastaComDesfazer(de, sob.dataset.folder || '').catch(err => toast(err.message, 'grave'));
+      };
+      addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', fim); addEventListener('pointercancel', fim);
+    });
+  });
+}
+
+// mover a pasta `de` para dentro de `mae` ('' = Início), com o mesmo nome; ou renomear (mesma mãe, nome novo). Leva tudo
+// o que tem dentro; o nome repetido no destino junta as duas, com confirmação (D4); o aviso tem Desfazer
+async function moverPastaComDesfazer(de, mae, nome = nomeDaPasta(de)) {
+  const para = juntarPasta(mae, nome);
+  if (para === de) return;
+  if (dentroDe(mae, de)) { toast('Uma pasta não pode ir para dentro dela mesma nem de uma pasta dela.', 'grave'); return; }
+  if (!cabeNaPasta(mae, alturaPasta(de))) return;
+  if (pastaExiste(para) && !await confirmBox('Juntar as pastas?', `Já existe a pasta "${mostrarCaminho(para)}". O que está em "${nomeDaPasta(de)}" vai para ela.`, 'Juntar')) return;
+  const vazias = [...extraFolders], aparencia = pastasCfg();
+  const movidos = await moverPasta(de, para, vazias.filter(e => dentroDe(e, de)));
+  renomearVazias(de, para);
+  if (!movidos.length && !pastaExiste(para)) { extraFolders.add(para); saveExtraFolders(); }   // pasta vazia: continua existindo no lugar novo
+  renomearAparencia(de, para);
+  selQuadros.clear();
+  if (dentroDe(curFolder, de)) location.hash = folderHash(para + curFolder.slice(de.length)); else await refresh();
+  const renomear = maePasta(de) === mae;
+  toast(renomear ? `Pasta renomeada para "${nome}"` : `Pasta "${nomeDaPasta(de)}" movida para ${mae ? `"${mostrarCaminho(mae)}"` : 'o Início'}`, 'botao', {
+    label: 'Desfazer', fn: async () => {
+      let erro = 0;
+      for (const [id, antes] of movidos) { try { await setBoardFolder(id, antes); } catch { erro++; } }
+      extraFolders.clear(); for (const v of vazias) extraFolders.add(v); saveExtraFolders();
+      gravarJson('lousa.pastas', aparencia);
+      toast(erro ? `${erro} quadro(s) não voltaram.` : 'Movimento desfeito', erro ? 'grave' : 'breve');
+      if (dentroDe(curFolder, para)) location.hash = folderHash(de + curFolder.slice(para.length)); else refresh();
+    } });
+}
+
+// "Nova pasta": pede o nome e cria dentro da pasta aberta (vazia até receber quadros)
 async function newFolder() {
-  const t = cleanFolder(await askText('Nova pasta (ex.: nome da disciplina)', ''));
+  if (!cabeNaPasta(curFolder)) return;
+  const t = nomeNovoDePasta(await askText(curFolder ? `Nova pasta dentro de "${nomeDaPasta(curFolder)}"` : 'Nova pasta (ex.: nome da disciplina)', ''));
   if (!t) return;
-  if (!folderList().some(f => f.name === t)) extraFolders.add(t);
+  const p = juntarPasta(curFolder, t);
+  if (!pastaExiste(p)) extraFolders.add(p);
   saveExtraFolders();
-  openFolder(t);
+  openFolder(p);
 }
 
 // escolher vários quadros de uma vez para mover para a pasta. Os sem pasta vêm primeiro; os que já estão em outra
@@ -384,11 +517,11 @@ function pickBoards(folder) {
       <span class="t">${esc(b.title)}</span><small>${fmt(b.updated)}</small></label>`;
   const d = document.createElement('dialog');
   d.className = 'g-pick';
-  d.innerHTML = `<h3>Mover quadros para "${esc(folder)}"</h3>
+  d.innerHTML = `<h3>Mover quadros para "${esc(nomeDaPasta(folder))}"</h3>
     <input type="search" class="g-pick-busca" placeholder="Procurar quadro ou pasta" aria-label="Procurar quadro ou pasta">
     <div class="g-pick-list">
       <div class="g-pick-grupo" data-grupo=""><div class="g-pick-tit">Sem pasta <small>${soltos.length}</small></div>${soltos.map(linha).join('') || '<small class="g-pick-vazio">Nenhum quadro solto.</small>'}</div>
-      ${pastas.map(p => `<details class="g-pick-grupo" data-grupo="${esc(p)}"><summary class="g-pick-tit">${ICON_FOLDER} Já na pasta "${esc(p)}" <small>${porPasta.get(p).length}</small></summary>${porPasta.get(p).map(linha).join('')}</details>`).join('')}
+      ${pastas.map(p => `<details class="g-pick-grupo" data-grupo="${esc(p)}"><summary class="g-pick-tit">${ICON_FOLDER} Já na pasta "${esc(mostrarCaminho(p))}" <small>${porPasta.get(p).length}</small></summary>${porPasta.get(p).map(linha).join('')}</details>`).join('')}
     </div>
     <div class="acts"><button class="btn" data-a="0">Cancelar</button><button class="btn primary" data-a="1" disabled>Mover</button></div>`;
   document.body.appendChild(d);
@@ -423,14 +556,18 @@ function pickBoards(folder) {
   busca.focus();
 }
 
-// menu da pasta: abrir, renomear, remover (os quadros voltam para a raiz; nenhum quadro é apagado)
+// menu da pasta: abrir, renomear, mover, cor e ícone, remover (o que tem dentro sobe para a pasta de cima; nenhum
+// quadro é apagado) e mandar para a lixeira com tudo o que tem dentro (volta inteira pelo "Restaurar a pasta")
 function folderMenu(anchor, name) {
-  const ids = boards.filter(b => b.folder === name).map(b => b.id);
+  const doGalho = boards.filter(b => dentroDe(b.folder || '', name));
+  const mae = maePasta(name);
   showPop(anchor, `<div class="menu">
     <button data-a="open">${ICON_FOLDER} Abrir</button>
     <button data-a="rename">${ICON.edit} Renomear pasta</button>
+    <button data-a="mover">${ICON_FOLDER} Mover para a pasta…</button>
     <button data-a="aparencia">${ICON.color} Cor e ícone…</button>
-    <hr><button data-a="undo">${ICON.close} Remover a pasta (os quadros ficam)</button></div>`, p => {
+    <hr><button data-a="undo">${ICON.close} Remover a pasta (o que tem dentro fica)</button>
+    <button data-a="lixeira">${ICON.trash || ICON.close} Mandar a pasta para a lixeira</button></div>`, p => {
     const on = (a, fn) => p.querySelector(`[data-a="${a}"]`).onclick = async () => {
       hidePop();
       try { await fn(); } catch (e) { toast(e.message); refresh(); }
@@ -438,25 +575,50 @@ function folderMenu(anchor, name) {
     on('open', () => openFolder(name));
     p.querySelector('[data-a="aparencia"]').onclick = () => { hidePop(); aparenciaPop(anchor, name); };
     on('rename', async () => {
-      const t = cleanFolder(await askText('Renomear pasta', name));
-      if (!t || t === name) return;
-      if (folderList().some(f => f.name === t) &&
-        !await confirmBox('Juntar as pastas?', `Já existe a pasta "${t}". Os quadros de "${name}" vão para ela.`, 'Juntar')) return;
-      if (extraFolders.delete(name)) extraFolders.add(t);
-      saveExtraFolders();
-      renomearAparencia(name, t);
-      await moveBoards(ids, t);
-      if (curFolder === name) location.hash = folderHash(t); else refresh();
+      const t = nomeNovoDePasta(await askText('Renomear pasta', nomeDaPasta(name)));
+      if (!t || t === nomeDaPasta(name)) return;
+      await moverPastaComDesfazer(name, mae, t);
     });
+    p.querySelector('[data-a="mover"]').onclick = () => { hidePop(); arvorePop(anchor, `Mover "${nomeDaPasta(name)}" para`, name, destino => moverPastaComDesfazer(name, destino).catch(e => { toast(e.message, 'grave'); refresh(); })); };
     on('undo', async () => {
-      if (ids.length && !await confirmBox('Remover a pasta?', `Os ${ids.length} quadro(s) de "${name}" voltam para a lista principal. Nenhum quadro é apagado.`, 'Remover a pasta')) return;
-      extraFolders.delete(name);
+      const ondeVai = mae ? `a pasta "${mostrarCaminho(mae)}"` : 'a lista principal';
+      if (doGalho.length && !await confirmBox('Remover a pasta?', `Os ${doGalho.length} quadro(s) e as pastas de dentro de "${nomeDaPasta(name)}" sobem para ${ondeVai}. Nenhum quadro é apagado.`, 'Remover a pasta')) return;
+      // o que estava em "name/..." passa para "mae/...": os quadros de name vão para a mãe, as filhas sobem um nível
+      const novo = f => { const resto = f.slice(name.length + 1); return resto ? juntarPasta(mae, resto) : mae; };
+      for (const e of [...extraFolders]) if (dentroDe(e, name)) { extraFolders.delete(e); const n = novo(e); if (n) extraFolders.add(n); }
       saveExtraFolders();
-      mudarPasta(name, null);
-      await moveBoards(ids, '');
-      if (curFolder === name) location.hash = '#/'; else refresh();
+      const c = pastasCfg(); delete c[name];
+      for (const k of Object.keys(c)) if (dentroDe(k, name)) { const n = novo(k); if (n && !c[n]) c[n] = c[k]; delete c[k]; }
+      gravarJson('lousa.pastas', c);
+      let falhas = 0;
+      for (const b of doGalho) { try { await setBoardFolder(b.id, novo(b.folder)); } catch { falhas++; } }
+      if (falhas) toast(`${falhas} quadro(s) não puderam ser movidos.`, 'grave');
+      if (dentroDe(curFolder, name)) location.hash = folderHash(mae); else refresh();
+    });
+    on('lixeira', async () => {
+      const subs = folderList().filter(f => dentroDe(f.name, name) && f.name !== name).length;
+      if (!await confirmBox('Mandar a pasta para a lixeira?', `"${nomeDaPasta(name)}" vai para a lixeira com ${doGalho.length} quadro(s)${subs ? ` e ${subs} pasta(s) de dentro` : ''}. Nada é apagado de vez: na Lixeira, "Restaurar a pasta" devolve tudo ao mesmo lugar.`, 'Mandar para a lixeira')) return;
+      const aparencia = Object.fromEntries(Object.entries(pastasCfg()).filter(([k]) => dentroDe(k, name)));
+      const r = await pastaParaLixeira(name, [...extraFolders].filter(e => dentroDe(e, name)), aparencia);
+      for (const e of [...extraFolders]) if (dentroDe(e, name)) extraFolders.delete(e);
+      saveExtraFolders();
+      const c = pastasCfg(); for (const k of Object.keys(c)) if (dentroDe(k, name)) delete c[k]; gravarJson('lousa.pastas', c);
+      toast(`Pasta "${nomeDaPasta(name)}" na lixeira (${r.quadros} quadro${r.quadros === 1 ? '' : 's'}). Para trazer de volta: Lixeira, "Restaurar a pasta".`, 'comum');
+      if (dentroDe(curFolder, name)) location.hash = folderHash(mae); else refresh();
     });
   }, 'below');
+}
+
+// a árvore das pastas para escolher um destino (Mover para a pasta…). `excluir`: a pasta que vai ser movida (ela e as de
+// dentro não aparecem como destino)
+function arvorePop(anchor, titulo, excluir, escolher, extra = '') {
+  const lista = folderList().filter(f => !excluir || !dentroDe(f.name, excluir));
+  showPop(anchor, `<h4>${esc(titulo)}</h4><div class="menu g-move g-arvore">
+    ${excluir && maePasta(excluir) === '' ? '' : `<button data-f="">${ICON.back}<span>Início (sem pasta)</span></button>`}
+    ${lista.map(f => `<button data-f="${esc(f.name)}" style="padding-left:${8 + 18 * (nivelPasta(f.name) - 1)}px" title="${esc(mostrarCaminho(f.name))}">${ICON_FOLDER}<span>${esc(nomeDaPasta(f.name))}</span></button>`).join('')}
+    ${extra}</div>`, p => {
+    p.querySelectorAll('[data-f]').forEach(x => x.onclick = () => { hidePop(); escolher(x.dataset.f); });
+  }, 'above');
 }
 
 async function moveBoards(ids, folder) {
@@ -495,11 +657,11 @@ function moveMenu(anchor, idOuIds) {
   const ids = Array.isArray(idOuIds) ? idOuIds : [idOuIds];
   const deles = [...new Set(ids.map(id => boards.find(x => x.id === id)?.folder || ''))];
   const atual = deles.length === 1 ? deles[0] : null;   // null: os selecionados estão em pastas diferentes
-  const outras = folderList().filter(f => f.name !== atual);
-  showPop(anchor, `<h4>Mover ${ids.length > 1 ? ids.length + ' quadros ' : ''}para a pasta</h4><div class="menu g-move">
-    ${outras.map(f => `<button data-f="${esc(f.name)}">${ICON_FOLDER}<span>${esc(f.name)}</span></button>`).join('')}
+  const outras = folderList();
+  showPop(anchor, `<h4>Mover ${ids.length > 1 ? ids.length + ' quadros ' : ''}para a pasta</h4><div class="menu g-move g-arvore">
+    ${outras.map(f => `<button data-f="${esc(f.name)}"${f.name === atual ? ' disabled' : ''} style="padding-left:${8 + 18 * (nivelPasta(f.name) - 1)}px" title="${esc(mostrarCaminho(f.name))}">${ICON_FOLDER}<span>${esc(nomeDaPasta(f.name))}</span></button>`).join('')}
     ${outras.length ? '<hr>' : ''}
-    <button data-a="new">${ICON.plus} Nova pasta…</button>
+    <button data-a="new">${ICON.plus} ${curFolder ? `Nova pasta dentro de "${esc(nomeDaPasta(curFolder))}"…` : 'Nova pasta…'}</button>
     ${atual !== '' ? `<button data-a="none">${ICON.back} Sem pasta (lista principal)</button>` : ''}</div>`, p => {
     const go = async folder => {
       hidePop();
@@ -508,8 +670,9 @@ function moveMenu(anchor, idOuIds) {
     p.querySelectorAll('[data-f]').forEach(x => x.onclick = () => go(x.dataset.f));
     p.querySelector('[data-a="new"]').onclick = async () => {
       hidePop();
-      const t = cleanFolder(await askText('Nova pasta (ex.: nome da disciplina)', ''));
-      if (t) go(t);
+      if (!cabeNaPasta(curFolder)) return;
+      const t = nomeNovoDePasta(await askText('Nova pasta (ex.: nome da disciplina)', ''));
+      if (t) go(juntarPasta(curFolder, t));
     };
     const none = p.querySelector('[data-a="none"]');
     if (none) none.onclick = () => go('');
@@ -738,15 +901,29 @@ async function showTrash() {
   $('board').hidden = true;
   $('gallery').hidden = false;
   document.title = 'Lixeira — Giz Livre';
-  try { trash = await listTrash(); } catch (e) { trash = []; toast(e.message, 'grave'); }
+  try { [trash, trashPastas] = await Promise.all([listTrash(), listarPastasNaLixeira()]); } catch (e) { trash = []; trashPastas = []; toast(e.message, 'grave'); }
+  if (trashGrupo && !trashPastas.some(g => g.grupo === trashGrupo)) trashGrupo = '';
   renderTrash();
 }
 
 function renderTrash() {
   const q = plain($('gSearch').value.trim());
-  const list = trash.filter(t => !q || plain(t.title).includes(q) || plain(t.folder).includes(q));
-  $('gGrid').innerHTML = `${backNav('Lixeira', q ? 'pesquisa na lixeira' : '')}
-    <div class="g-note">Os quadros excluídos ficam guardados aqui. Toque em "Restaurar" para devolver um quadro à galeria (e à pasta em que estava).</div>
+  // os quadros de uma pasta inteira na lixeira ficam no cartão dela ("Ver os quadros"); cada um volta sozinho também
+  const deGrupo = new Map(trashPastas.flatMap(g => g.nomes.map(n => [n, g.grupo])));
+  const grupo = trashPastas.find(g => g.grupo === trashGrupo);
+  const list = trash.filter(t => (grupo ? deGrupo.get(t.nome) === grupo.grupo : !deGrupo.has(t.nome))
+    && (!q || plain(t.title).includes(q) || plain(t.folder).includes(q)));
+  const pastas = grupo ? [] : trashPastas.filter(g => !q || plain(g.caminho).includes(q));
+  const gcards = pastas.length ? `<div class="g-folders">${pastas.map(g => `
+      <div class="fcard trash-pasta" data-grupo="${esc(g.grupo)}">
+        ${iconePasta(g.caminho)}
+        <span class="fmeta"><span class="t">${esc(nomeDaPasta(g.caminho))}</span><span class="d">${maePasta(g.caminho) ? `<span class="g-inf">${esc(mostrarCaminho(maePasta(g.caminho)))}</span> · ` : ''}${g.nomes.length} quadro${g.nomes.length === 1 ? '' : 's'} · Excluída: ${fmt(g.quando)}</span></span>
+        <span class="g-acts"><button class="btn g-restore-pasta">${ICON.restore} Restaurar a pasta</button>${g.nomes.length ? '<button class="btn g-ver-pasta">Ver os quadros</button>' : ''}</span>
+      </div>`).join('')}</div>` : '';
+  $('gGrid').innerHTML = `${backNav(grupo ? `Lixeira › ${mostrarCaminho(grupo.caminho)}` : 'Lixeira', q ? 'pesquisa na lixeira' : '')}
+    <div class="g-note">${grupo ? `Quadros da pasta "${esc(mostrarCaminho(grupo.caminho))}", que está na lixeira. "Restaurar" devolve só um quadro; para trazer a pasta inteira, volte à Lixeira e use "Restaurar a pasta". <a href="#" class="g-lixeira-toda">Voltar à Lixeira</a>`
+      : 'Os quadros excluídos ficam guardados aqui. Toque em "Restaurar" para devolver um quadro à galeria (e à pasta em que estava).'}</div>
+    ${gcards}
     ${list.map(t => `
       <div class="card trash" data-nome="${esc(t.nome)}">
         <div class="thumb"${t.thumb ? ` style="background-image:url('/api/lixeira/${esc(t.nome)}.png')"` : ''}></div>
@@ -754,11 +931,39 @@ function renderTrash() {
           <div class="d">${t.folder ? `<span class="g-inf">${esc(t.folder)}</span> · ` : ''}Excluído: ${fmt(t.deleted)}</div></div>
         <div class="g-acts"><button class="btn g-restore">${ICON.restore} Restaurar</button></div>
       </div>`).join('')}
-    ${list.length ? '' : `<div class="g-empty">${q ? 'Nenhum quadro excluído com esse nome.' : 'A lixeira está vazia.'}</div>`}`;
+    ${list.length || pastas.length ? '' : `<div class="g-empty">${q ? 'Nenhum quadro excluído com esse nome.' : 'A lixeira está vazia.'}</div>`}`;
   bindBack();
   $('gGrid').querySelectorAll('.card.trash').forEach(c => {
     c.querySelector('.g-restore').onclick = () => restore(c.dataset.nome);
   });
+  const toda = $('gGrid').querySelector('.g-lixeira-toda');
+  if (toda) toda.onclick = e => { e.preventDefault(); trashGrupo = ''; renderTrash(); };
+  $('gGrid').querySelectorAll('.trash-pasta').forEach(c => {
+    const g = trashPastas.find(x => x.grupo === c.dataset.grupo);
+    c.querySelector('.g-restore-pasta').onclick = () => restaurarPastaDaLixeira(g).catch(e => { toast(e.message, 'grave'); showTrash(); });
+    const ver = c.querySelector('.g-ver-pasta');
+    if (ver) ver.onclick = () => { trashGrupo = g.grupo; renderTrash(); };
+  });
+}
+
+// D2 das pastas aninhadas: a pasta volta inteira (quadros, pastas vazias, cor e ícone) ao mesmo caminho; se esse caminho
+// voltou a existir nesse meio-tempo, junta com confirmação, como no D4
+async function restaurarPastaDaLixeira(g) {
+  const existeAqui = [...extraFolders].some(e => dentroDe(e, g.caminho));
+  let r = await restaurarPasta(g.grupo, false, existeAqui);
+  if (r.existe) {
+    if (!await confirmBox('Juntar as pastas?', `Já existe a pasta "${mostrarCaminho(g.caminho)}" na galeria. O que volta da lixeira vai para ela.`, 'Juntar')) return;
+    r = await restaurarPasta(g.grupo, true, existeAqui);
+  }
+  for (const v of r.vazias || []) { const c = cleanCaminho(v); if (c) extraFolders.add(c); }
+  if (!(r.quadros || []).length) extraFolders.add(g.caminho);   // pasta só com pastas vazias (ou vazia): volta mesmo assim
+  saveExtraFolders();
+  const c = pastasCfg();
+  for (const [k, a] of Object.entries(r.aparencia || {})) if (!c[k] && a && typeof a === 'object') c[k] = a;
+  gravarJson('lousa.pastas', c);
+  trashGrupo = '';
+  toast(r.falharam ? `${r.falharam} quadro(s) não voltaram agora; continuam na lixeira.` : `Pasta "${nomeDaPasta(g.caminho)}" restaurada (${(r.quadros || []).length} quadro${(r.quadros || []).length === 1 ? '' : 's'}).`, r.falharam ? 'grave' : 'comum');
+  showTrash();
 }
 
 // Importa imagens (um quadro por imagem, ex.: quadros exportados de outra lousa) ou arquivos .lousa
@@ -1015,7 +1220,7 @@ async function route() {
   if (!m) {
     const mp = location.hash.match(/^#\/p\/(.+)$/);
     let folder = '';
-    if (mp) { try { folder = cleanFolder(decodeURIComponent(mp[1])); } catch { folder = ''; } }
+    if (mp) { try { folder = cleanCaminho(decodeURIComponent(mp[1])); } catch { folder = ''; } }
     return showGallery(folder);
   }
   try {
@@ -1024,7 +1229,7 @@ async function route() {
     $('gallery').hidden = true;
     $('board').hidden = false;
     document.title = (data.title || 'Sem título') + ' — Giz Livre';
-    openBoard(m[1], data, () => { location.hash = marcador ? '#/marcadores' : folderHash(cleanFolder(data.folder)); });
+    openBoard(m[1], data, () => { location.hash = marcador ? '#/marcadores' : folderHash(cleanCaminho(data.folder)); });
     // depois do primeiro quadro de animação ou, com a página escondida (que não recebe quadros), por um relógio: só
     // pelo quadro de animação, o marcador não abria até a página voltar a aparecer (T3)
     if (marcador) {

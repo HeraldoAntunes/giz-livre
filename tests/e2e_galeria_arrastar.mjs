@@ -171,6 +171,14 @@ try {
   await desfazer(); await espera(600);
   conferir('e "Desfazer" o devolve à "Física"', pasta('qf') === 'Física', pasta('qf'));
 
+  console.log('Pastas dentro de pastas (01/12/2026): o cartão de uma pasta também se arrasta');
+  await galeria();
+  await arrastarMouse(fcard('Química'), fcard('Física'));
+  await ate(`!document.querySelector(${literalJs(fcard('Química'))})`);
+  conferir('a pasta "Química" solta em "Física" vira "Física/Química", com o quadro dela', pasta('qq') === 'Física/Química', pasta('qq'));
+  await desfazer(); await ate(`!!document.querySelector(${literalJs(fcard('Química'))})`);
+  conferir('e "Desfazer" a devolve ao Início', pasta('qq') === 'Química', pasta('qq'));
+
   console.log('O menu "Mover para a pasta" continua');
   await galeria();
   await avaliar(`document.querySelector(${literalJs(card('qe') + ' .dots')}).click()`); await espera(300);

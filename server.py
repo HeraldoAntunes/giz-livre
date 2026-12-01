@@ -72,7 +72,7 @@ def pasta_dados_padrao() -> Path:
 
 DADOS = pasta_dados_padrao()
 LIXEIRA = DADOS / "lixeira"
-VERSAO = "1.21.0"
+VERSAO = "1.21.1"
 # nomes reservados do Windows (CON, NUL, COM1...) não viram nome de arquivo; \Z e não $, que aceita uma quebra de linha no fim
 ID_OK = re.compile(r"^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\Z)[A-Za-z0-9_-]{1,64}\Z", re.IGNORECASE)
 # arquivo da lixeira: <id>_<AAAAMMDD-HHMMSS>[-n] (o DELETE dá esse nome); barra e ponto nunca passam
@@ -196,6 +196,26 @@ def trocar_com_paciencia(tmp: str, caminho: Path) -> None:
             if espera is None:
                 if paciencia:
                     diario(f"gravação de {caminho.name}: o arquivo continuou preso depois de {n} tentativas ({e})")
+                raise
+            time.sleep(espera)
+
+
+# 01/12/2026 (aviso "Failed to fetch" ao desenhar o PDF do agente no PC do professor): ler um arquivo que o OneDrive ou o
+# antivírus está segurando dá PermissionError por um instante. Na leitura do PDF do agente, tenta de novo com espera curta
+# (cerca de 3 s no total) e anota no diário; se continuar preso, quem chamou responde com um erro que a página entende.
+ESPERAS_LER_PRESO = (0.1, 0.2, 0.4, 0.8, 1.5)
+
+
+def ler_com_paciencia(arq: Path) -> bytes:
+    for n, espera in enumerate((*ESPERAS_LER_PRESO, None), 1):
+        try:
+            dados = arq.read_bytes()
+            if n > 1:
+                diario(f"leitura de {arq.name}: o arquivo estava preso (OneDrive ou antivírus); deu certo na tentativa {n}")
+            return dados
+        except PermissionError as e:
+            if espera is None:
+                diario(f"leitura de {arq.name}: o arquivo continuou preso depois de {n} tentativas ({e})")
                 raise
             time.sleep(espera)
 
@@ -421,11 +441,154 @@ def limpar_temporarios(pasta: Path, idade_s: float = 120) -> int:
 RESUMOS: dict[str, tuple] = {}     # id -> (mtime_ns, tamanho, resumo): a galeria não relê quadros que não mudaram
 
 
+# Pastas dentro de pastas (01/12/2026): o campo `folder` do quadro é o caminho, com "/" entre os níveis
+# ("Física/2026/Turma A"). Sem migração: o quadro antigo guarda o mesmo texto e abre igual; uma versão antiga do Giz
+# mostra o caminho como uma pasta só. Até 5 níveis e 80 caracteres por nome.
+PASTA_NIVEIS = 5
+PASTA_NOME_MAX = 80
+
+
+def _limpar_nome_pasta(s: str) -> str:
+    return re.sub(r"\s+", " ", "".join(c for c in s if c.isprintable())).strip()[:PASTA_NOME_MAX]
+
+
 def nome_pasta(valor) -> str:
-    """Nome de pasta da galeria (campo `folder` do quadro): texto curto, sem controles; vazio = sem pasta."""
+    """Caminho de pasta lido de um quadro gravado (campo `folder`): cada nome sem controles, espaços simples, até 80
+    caracteres; partes vazias, "." e ".." nunca ficam. Leitura tolerante: um quadro antigo nunca deixa de abrir nem
+    de salvar por causa da pasta (quem manda um caminho novo passa pelo caminho_pasta, que recusa). Vazio = sem pasta."""
     if not isinstance(valor, str):
         return ""
-    return re.sub(r"\s+", " ", "".join(c for c in valor if c.isprintable())).strip()[:80]
+    partes = [_limpar_nome_pasta(p) for p in valor.split("/")]
+    return "/".join(p for p in partes if p and p not in (".", ".."))
+
+
+def caminho_pasta(valor) -> str:
+    """Caminho de pasta pedido pela galeria ou pelo agente (mover, renomear, criar): recusa parte vazia ("//", "/" no
+    começo ou no fim), "." e "..", nome com mais de 80 caracteres e mais de 5 níveis. "" = sem pasta."""
+    if not isinstance(valor, str):
+        raise ValueError("pasta: um texto, com / entre os níveis (vazio = sem pasta)")
+    valor = valor.strip()
+    if not valor:
+        return ""
+    partes = []
+    for bruto in valor.split("/"):
+        p = re.sub(r"\s+", " ", "".join(c for c in bruto if c.isprintable())).strip()
+        if not p or p in (".", ".."):
+            raise ValueError(f"pasta {valor[:120]!r}: caminho inválido (parte vazia, \".\" ou \"..\")")
+        if len(p) > PASTA_NOME_MAX:
+            raise ValueError(f"pasta: nome com mais de {PASTA_NOME_MAX} caracteres")
+        partes.append(p)
+    if len(partes) > PASTA_NIVEIS:
+        raise ValueError(f"pasta: no máximo {PASTA_NIVEIS} níveis")
+    return "/".join(partes)
+
+
+def niveis_pasta(caminho: str) -> int:
+    return len(caminho.split("/")) if caminho else 0
+
+
+def pasta_dentro(caminho: str, de: str) -> bool:
+    """O caminho é a pasta `de` ou fica dentro dela (filha, neta...)."""
+    return bool(de) and (caminho == de or caminho.startswith(de + "/"))
+
+
+def pasta_do_agente(valor) -> str:
+    """Caminho de pasta mandado por um agente de IA ("A/B"): a mesma regra do caminho_pasta, com a recusa do agente."""
+    try:
+        return caminho_pasta(valor)
+    except ValueError as e:
+        raise RecusaAgente(str(e))
+
+
+def mover_pasta(de: str, para: str, extras: list | None = None) -> list:
+    """Renomear ou mover uma pasta: ela e tudo o que tem dentro (filhas, netas) vão para `para` (caminho completo
+    novo). Se `para` já existir, as duas se juntam (a galeria confirma antes). Devolve [[id, pasta de antes], ...]
+    para o Desfazer. `extras`: as pastas vazias que a galeria conhece, só para conferir os níveis."""
+    de, para = caminho_pasta(de), caminho_pasta(para)
+    if not de or not para:
+        raise ValueError("pasta: de onde e para onde")
+    if de == para:
+        return []
+    if pasta_dentro(para, de):
+        raise ValueError("Uma pasta não pode ir para dentro dela mesma nem de uma pasta dela.")
+    quadros = [(b["id"], b.get("folder", "")) for b in listar_quadros() if pasta_dentro(b.get("folder", ""), de)]
+    fundo = max([niveis_pasta(f) for _, f in quadros] + [niveis_pasta(e) for e in (extras or [])
+                                                        if isinstance(e, str) and pasta_dentro(nome_pasta(e), de)]
+                + [niveis_pasta(de)])
+    altura = fundo - niveis_pasta(de) + 1   # quantos níveis a pasta ocupa, contando ela
+    if niveis_pasta(para) - 1 + altura > PASTA_NIVEIS:
+        sobram = PASTA_NIVEIS - (niveis_pasta(para) - 1)
+        raise ValueError(f"Não cabe: esta pasta tem {altura} nível(is) com as de dentro, e ali só sobram {sobram} "
+                         f"(o máximo são {PASTA_NIVEIS}). Nada foi mudado.")
+    feitos = []
+    for bid, antes in quadros:
+        try:
+            mudar_nome_ou_pasta(bid, None, para + antes[len(de):])
+            feitos.append([bid, antes])
+        except FileNotFoundError:
+            continue   # saiu (lixeira) enquanto isso
+    return feitos
+
+
+# Pasta para a lixeira (D2 das pastas aninhadas): os quadros dela e das filhas vão para a lixeira, cada um como sempre
+# foi, e um arquivo do grupo em lixeira/pastas/<grupo>.json guarda o caminho, os nomes na lixeira, as pastas vazias e
+# a cor e o ícone, para "Restaurar a pasta" devolver tudo. Cada quadro também volta sozinho, pelo cartão dele.
+GRUPO_OK = re.compile(r"^p\d{8}-\d{6}-[0-9a-f]{6}\Z")
+
+
+def arq_grupo_lixeira(grupo: str) -> Path:
+    if not isinstance(grupo, str) or not GRUPO_OK.match(grupo):
+        raise CaminhoRecusado(f"grupo da lixeira recusado: {grupo!r}"[:200])
+    return dentro_da_pasta(dentro_da_pasta(LIXEIRA, "pastas"), grupo + ".json")
+
+
+def pasta_para_lixeira(caminho: str, vazias=None, aparencia=None) -> dict:
+    caminho = caminho_pasta(caminho)
+    if not caminho:
+        raise ValueError("pasta: qual")
+    vazias = [nome_pasta(v) for v in (vazias or []) if isinstance(v, str)]
+    vazias = sorted({v for v in vazias if pasta_dentro(v, caminho)})
+    aparencia = {nome_pasta(k): {c: v for c, v in a.items() if c in ("cor", "icone") and isinstance(v, str) and len(v) < 40}
+                 for k, a in (aparencia or {}).items() if isinstance(k, str) and isinstance(a, dict)}
+    aparencia = {k: a for k, a in aparencia.items() if a and pasta_dentro(k, caminho)}
+    grupo = f"p{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    nomes = []
+    for b in listar_quadros():
+        if pasta_dentro(b.get("folder", ""), caminho):
+            nome = mover_para_lixeira(b["id"])
+            if nome:
+                nomes.append(nome)
+    arq = arq_grupo_lixeira(grupo)
+    arq.parent.mkdir(exist_ok=True)
+    gravar_atomico(arq, json.dumps({"grupo": grupo, "caminho": caminho, "quando": int(time.time() * 1000),
+                                    "nomes": nomes, "vazias": vazias, "aparencia": aparencia},
+                                   ensure_ascii=False).encode("utf-8"))
+    return {"grupo": grupo, "caminho": caminho, "quadros": len(nomes)}
+
+
+def grupos_lixeira() -> list:
+    """As pastas inteiras na lixeira (mais recente primeiro), com os quadros delas que ainda estão lá."""
+    pasta = LIXEIRA / "pastas"
+    lista = []
+    for arq in (pasta.glob("*.json") if pasta.is_dir() else []):
+        if not GRUPO_OK.match(arq.stem):
+            continue
+        try:
+            g = json.loads(arq.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        nomes = [n for n in g.get("nomes", []) if isinstance(n, str) and LIXO_OK.match(n) and arq_lixeira(n).is_file()]
+        vazias = [v for v in g.get("vazias", []) if isinstance(v, str)]
+        if not nomes and not vazias:
+            continue   # tudo já voltou, um por um
+        lista.append({"grupo": arq.stem, "caminho": nome_pasta(g.get("caminho")), "quando": numero(g.get("quando")),
+                      "nomes": nomes, "vazias": vazias, "aparencia": g.get("aparencia") or {}})
+    lista.sort(key=lambda x: (x["quando"], x["grupo"]), reverse=True)
+    return lista
+
+
+def esquecer_grupo_lixeira(grupo: str) -> None:
+    apagar_ou_registrar(arq_grupo_lixeira(grupo))
 
 
 def numero(v) -> float:
@@ -670,11 +833,18 @@ def listar_quadros() -> list:
 # chegado era cortada no meio (auditoria de 29/10/2026, rodada 2).
 EM_ANDAMENTO = 0
 TRAVA_ANDAMENTO = threading.Lock()
+SAINDO = False   # o servidor está saindo: a página que espera comandos da IA é liberada na hora
+# 01/12/2026: o laço em que a página espera comandos da IA (F6) é um POST que fica aberto até 25 s e não grava nada.
+# Contado como gravação, segurava a saída os 15 s inteiros e deixava "saindo com 1 gravação" no diário; e a porta
+# ficava ocupada se o professor reabrisse logo.
+NAO_GRAVAM = ("/api/agente-vivo/fila",)
 
 
 def em_andamento(metodo):
     def envolto(self, *a, **kw):
         global EM_ANDAMENTO
+        if str(getattr(self, "path", "")).split("?")[0] in NAO_GRAVAM:
+            return metodo(self, *a, **kw)
         with TRAVA_ANDAMENTO:
             EM_ANDAMENTO += 1
         try:
@@ -687,6 +857,10 @@ def em_andamento(metodo):
 
 def esperar_gravacoes(limite_s: float = 15) -> int:
     """Espera os pedidos que mudam algo terminarem (no máximo `limite_s`). Devolve quantos ainda faltavam."""
+    global SAINDO
+    SAINDO = True
+    with VIVO_COND:   # a página que espera comandos da IA recebe "nada" agora, em vez de daqui a até 25 s
+        VIVO_COND.notify_all()
     fim = time.time() + limite_s
     while EM_ANDAMENTO and time.time() < fim:
         time.sleep(0.05)
@@ -699,6 +873,16 @@ class Servidor(ThreadingHTTPServer):
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # 01/12/2026 (aviso "Failed to fetch" ao desenhar o PDF do agente no PC do professor): em HTTP/1.0 cada pedido abria
+    # uma conexão e o servidor a fechava, deixando o par de portas em TIME_WAIT do lado dele (cerca de 600 ao desenhar
+    # 231 páginas). Quando o Windows dava à página uma porta de cliente ainda em TIME_WAIT, a conexão nova não passava
+    # (ERR_CONNECTION_TIMED_OUT) e o envio de uma página falhava. Com HTTP/1.1, a página reaproveita as conexões.
+    # Regras para isso não travar nada: toda resposta diz o tamanho ou fecha a conexão (end_headers); pedido com corpo
+    # que não foi lido inteiro (recusado antes) fecha a conexão, para os bytes que sobraram não virarem o pedido seguinte;
+    # conexão ociosa fecha sozinha depois de `timeout` segundos (as linhas de execução são daemon: a saída não espera).
+    protocol_version = "HTTP/1.1"
+    timeout = float(os.environ.get("GIZ_OCIOSA_S") or 60)   # GIZ_OCIOSA_S: só nos testes
+
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(APP), **kw)
 
@@ -711,7 +895,28 @@ class Handler(SimpleHTTPRequestHandler):
 
     CACHE = "no-store"   # as imagens guardadas (nome = hash do conteúdo) usam cache longo; o resto, nenhum
 
+    def send_header(self, chave, valor):
+        k = chave.lower()
+        if k == "content-length":
+            self._tem_tamanho = True
+        elif k == "connection" and str(valor).lower() == "close":
+            self._fechar_avisado = True
+        super().send_header(chave, valor)
+
+    def _corpo_sobrando(self) -> bool:
+        """O pedido trouxe corpo e ele não foi lido inteiro (recusa antes de ler, ou corpo sem tamanho)."""
+        h = getattr(self, "headers", None)
+        if h is None or getattr(self, "_corpo_lido", False):
+            return False
+        return bool(h.get("Transfer-Encoding")) or (h.get("Content-Length") or "0").strip() not in ("", "0")
+
     def end_headers(self):
+        # keep-alive só quando a página consegue saber onde a resposta acaba e nada do pedido ficou na conexão
+        sem_tamanho = not getattr(self, "_tem_tamanho", False) and getattr(self, "command", "") != "HEAD"
+        if (sem_tamanho or self._corpo_sobrando()) and not getattr(self, "_fechar_avisado", False):
+            self.send_header("Connection", "close")
+        if sem_tamanho or self._corpo_sobrando() or getattr(self, "_fechar_avisado", False):
+            self.close_connection = True
         self.send_header("Cache-Control", self.CACHE)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -732,6 +937,32 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
         return ok
+
+    def send_response(self, *a, **kw):
+        self._respondeu = True
+        super().send_response(*a, **kw)
+
+    def handle_one_request(self):
+        """01/12/2026: um erro sem tratamento num pedido fechava a conexão sem resposta nenhuma; a página via só "Failed
+        to fetch" e o diário ficava vazio (aviso do PDF do agente no PC do professor). Agora fica uma linha no diário e,
+        se nada foi respondido ainda, a página recebe um erro em JSON que ela sabe explicar."""
+        self._respondeu = self._tem_tamanho = self._fechar_avisado = self._corpo_lido = False
+        try:
+            super().handle_one_request()
+        except (ConnectionError, TimeoutError):
+            raise   # a página foi embora ou o pedido não chegou inteiro: não há a quem responder
+        except Exception as e:
+            rota = str(getattr(self, "path", "") or "").split("?")[0][:120]
+            diario(f"erro sem tratamento em {getattr(self, 'command', '?')} {rota}: {type(e).__name__}: {e}"[:400])
+            self.close_connection = True
+            if not self._respondeu:
+                preso = isinstance(e, PermissionError)
+                try:
+                    self._json({"erro": "um arquivo do Giz Livre está preso agora (OneDrive ou antivírus); tente de novo"
+                                if preso else "erro interno do Giz Livre", "preso": preso, "falha_interna": True},
+                               503 if preso else 500)
+                except OSError:
+                    pass
 
     def _json(self, obj, status=200):
         corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -836,13 +1067,19 @@ class Handler(SimpleHTTPRequestHandler):
                                        "formatos": ["infinito", *FORMATOS], "controle_ao_vivo": cfg["nivel"] >= 4})
                 if partes == ["quadros"]:
                     n = limite(50, 200)
-                    pasta, busca = nome_pasta(q("pasta")), q("busca").lower()
+                    try:
+                        pasta = caminho_pasta(q("pasta"))
+                    except ValueError as e:
+                        raise RecusaAgente(str(e))
+                    busca = q("busca").lower()
+                    dentro = q("subpastas") in ("1", "true", "sim")
                     abertos = quadros_abertos()
                     lista = [{"quadro": b["id"], "titulo": b["title"], "pasta": b.get("folder", ""),
                               "modo": b["mode"], "editado": b["updated"], "aberto": b["id"] in abertos,
                               "criado_por": b.get("criado_por")}
                              for b in listar_quadros()
-                             if (not pasta or b.get("folder") == pasta) and busca in b["title"].lower()]
+                             if (not pasta or b.get("folder") == pasta or (dentro and pasta_dentro(b.get("folder", ""), pasta)))
+                             and busca in b["title"].lower()]
                     registrar_agente("listar_quadros")
                     return self._json({"quadros": lista[:n], "total": len(lista)})
                 if len(partes) == 4 and partes[0] == "quadros" and partes[2] == "paginas" and partes[3].isdigit():
@@ -964,7 +1201,11 @@ class Handler(SimpleHTTPRequestHandler):
                 if not isinstance(pasta, str):
                     raise RecusaAgente("pasta: o nome da pasta (vazio tira da pasta)")
                 try:
-                    board = mudar_nome_ou_pasta(bid, None, nome_pasta(pasta))
+                    pasta = caminho_pasta(pasta)
+                except ValueError as e:
+                    raise RecusaAgente(str(e))
+                try:
+                    board = mudar_nome_ou_pasta(bid, None, pasta)
                 except FileNotFoundError:
                     raise RecusaAgente("quadro não encontrado", 404)
                 registrar_agente("mover_para_pasta", bid)
@@ -1030,6 +1271,7 @@ class Handler(SimpleHTTPRequestHandler):
             self._json({"erro": "tamanho do envio inválido"}, 413)
             return None
         corpo = self.rfile.read(n)
+        self._corpo_lido = len(corpo) == n
         if len(corpo) != n:
             self._json({"erro": "O envio foi interrompido; nada foi gravado."}, 400)
             return None
@@ -1072,6 +1314,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"erro": "O envio do arquivo foi interrompido; nada foi trazido."}, 400)
                 f.write(pedaco)
                 falta -= len(pedaco)
+            self._corpo_lido = True
             f.seek(0)
             try:
                 with TRAVA_PACOTE:
@@ -1150,6 +1393,8 @@ class Handler(SimpleHTTPRequestHandler):
                                "segundos": int(time.time() - c.get("inicio", time.time()))})
         if rota == "/api/lixeira":
             return self._json(listar_lixeira())
+        if rota == "/api/lixeira/pastas":   # pastas inteiras na lixeira (D2 das pastas aninhadas)
+            return self._json(grupos_lixeira())
         if rota.startswith("/api/lixeira/"):   # miniatura de um quadro da lixeira
             nome = rota[len("/api/lixeira/"):]
             nome = nome[:-4] if nome.endswith(".png") else ""
@@ -1172,7 +1417,11 @@ class Handler(SimpleHTTPRequestHandler):
             arq = arquivo_pdf_pendente(nome)
             if not arq or not arq.is_file():
                 return self._json({"erro": "PDF do agente não encontrado"}, 404)
-            return self._bytes(arq.read_bytes(), TIPO_PENDENTE[PDF_PENDENTE_OK.match(nome).group(1)])
+            try:
+                corpo = ler_com_paciencia(arq)
+            except PermissionError:
+                return self._json({"erro": "o arquivo do PDF está preso agora (OneDrive ou antivírus)", "preso": True}, 503)
+            return self._bytes(corpo, TIPO_PENDENTE[PDF_PENDENTE_OK.match(nome).group(1)])
         if rota.startswith("/assets/"):
             nome = rota[len("/assets/"):]
             arq = dentro_da_pasta(DADOS / "assets", nome) if ASSET_OK.match(nome) else None
@@ -1283,7 +1532,7 @@ class Handler(SimpleHTTPRequestHandler):
                 pacote = json.loads(corpo.decode("utf-8"))
                 if not isinstance(pacote, dict):
                     raise ValueError("pedido inválido")
-                pasta = nome_pasta(pacote.get("folder")) if "folder" in pacote else None
+                pasta = caminho_pasta(pacote.get("folder") or "") if "folder" in pacote else None
                 titulo = None
                 if "title" in pacote:
                     titulo = str(pacote["title"] or "").strip()[:200]
@@ -1586,6 +1835,26 @@ class Handler(SimpleHTTPRequestHandler):
                 TRAVA_OCR.release()
         if rota == "/api/lixeira/restaurar":
             return self._restaurar()
+        if rota == "/api/lixeira/restaurar-pasta":
+            return self._restaurar_pasta()
+        if rota in ("/api/pasta/mover", "/api/pasta/lixeira"):   # pastas dentro de pastas (01/12/2026)
+            corpo = self._corpo()
+            if corpo is None:
+                return
+            try:
+                pedido = json.loads(corpo.decode("utf-8"))
+                if not isinstance(pedido, dict):
+                    raise ValueError("pedido inválido")
+                if rota == "/api/pasta/mover":
+                    extras = pedido.get("vazias") if isinstance(pedido.get("vazias"), list) else []
+                    return self._json({"ok": True, "movidos": mover_pasta(pedido.get("de"), pedido.get("para"), extras)})
+                return self._json({"ok": True, **pasta_para_lixeira(pedido.get("caminho"), pedido.get("vazias"),
+                                                                    pedido.get("aparencia"))})
+            except (ValueError, CaminhoRecusado) as e:
+                return self._json({"erro": str(e)}, 400)
+            except OSError as e:
+                registrar(e)
+                return self._json({"erro": "Não consegui mexer na pasta agora; tente de novo."}, 500)
         if rota == "/api/marcadores":   # criar, renomear, mudar de grupo, reordenar e apagar marcadores (P65)
             corpo = self._corpo("marcadores")
             if corpo is None:
@@ -1647,31 +1916,78 @@ class Handler(SimpleHTTPRequestHandler):
                 raise ValueError("nome inválido")
         except Exception as e:
             return self._json({"erro": str(e)}, 400)
-        # Só um pedido pode consumir esta origem da lixeira; o segundo recebe um erro recuperável.
-        with trava("lixeira:" + nome):
-            origem = arq_lixeira(nome)
-            if origem.resolve().parent != LIXEIRA.resolve() or not origem.is_file():
-                return self._json({"erro": "não está na lixeira"}, 404)
-            bid = m.group(1)
+        try:
+            novo = restaurar_da_lixeira(nome)
+        except FileNotFoundError:
+            return self._json({"erro": "não está na lixeira"}, 404)
+        except OSError:
+            return self._json({"erro": "Não consegui restaurar agora; o quadro continua na lixeira. Tente de novo."}, 500)
+        return self._json({"ok": True, "id": novo, "renomeado": novo != m.group(1)})
 
-            def candidatos():   # o id de antes; se ocupado, o mesmo com um sufixo sorteado
-                if ID_OK.match(bid):   # um "con_..." posto à mão na lixeira volta como "con-xxxx"
-                    yield bid
-                while True:
-                    yield f"{bid[:55]}-{secrets.token_hex(4)}"
+    def _restaurar_pasta(self):
+        """D2 das pastas aninhadas: devolve a pasta inteira (os quadros dela que ainda estão na lixeira, as pastas
+        vazias, a cor e o ícone) ao mesmo caminho. Se esse caminho voltou a existir nesse meio-tempo, responde 409
+        com "existe" e só junta com "juntar": true (a galeria confirma, como no D4)."""
+        corpo = self._corpo()
+        if corpo is None:
+            return
+        try:
+            pacote = json.loads(corpo.decode("utf-8"))
+            if not isinstance(pacote, dict):
+                raise ValueError("pedido inválido")
+            arq = arq_grupo_lixeira(pacote.get("grupo"))
+            g = next((x for x in grupos_lixeira() if x["grupo"] == arq.stem), None)
+        except Exception as e:
+            return self._json({"erro": str(e)}, 400)
+        if g is None:
+            return self._json({"erro": "essa pasta não está mais na lixeira"}, 404)
+        existe = any(pasta_dentro(b.get("folder", ""), g["caminho"]) for b in listar_quadros())
+        if (existe or pacote.get("existe_na_galeria")) and pacote.get("juntar") is not True:
+            return self._json({"erro": "já existe uma pasta nesse caminho", "existe": True, "caminho": g["caminho"]}, 409)
+        voltaram, falharam = [], 0
+        for nome in g["nomes"]:
+            try:
+                voltaram.append(restaurar_da_lixeira(nome))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                falharam += 1
+        if not falharam:
+            esquecer_grupo_lixeira(g["grupo"])
+        return self._json({"ok": not falharam, "caminho": g["caminho"], "quadros": voltaram, "falharam": falharam,
+                           "vazias": g["vazias"], "aparencia": g["aparencia"]})
 
-            with id_publicavel(candidatos()) as novo:
-                # o quadro vai primeiro, numa troca dentro do mesmo disco (ou foi, ou ficou na lixeira com a miniatura);
-                # a miniatura vai depois e, se não for, sai. Antes ela ia primeiro e, se o quadro não fosse e a volta
-                # dela também falhasse, ficava solta na galeria ocupando o id (auditoria da rc.5)
-                try:
-                    os.replace(origem, arq_quadro(novo))
-                except OSError as e:
-                    registrar(e)
-                    return self._json({"erro": "Não consegui restaurar agora; o quadro continua na lixeira. "
-                                               "Tente de novo."}, 500)
-                mover_miniatura(arq_lixeira(nome, ".png"), arq_quadro(novo, ".png"))
-            return self._json({"ok": True, "id": novo, "renomeado": novo != bid})
+
+def restaurar_da_lixeira(nome: str) -> str:
+    """Devolve um quadro da lixeira para a galeria (com a pasta que ele tinha). Se o id já estiver em uso, ganha um id
+    novo. FileNotFoundError se ele já não está lá; OSError se o disco recusou (o quadro continua na lixeira)."""
+    m = LIXO_OK.match(nome)
+    if not m:
+        raise FileNotFoundError(nome)
+    # Só um pedido pode consumir esta origem da lixeira; o segundo recebe um erro recuperável.
+    with trava("lixeira:" + nome):
+        origem = arq_lixeira(nome)
+        if origem.resolve().parent != LIXEIRA.resolve() or not origem.is_file():
+            raise FileNotFoundError(nome)
+        bid = m.group(1)
+
+        def candidatos():   # o id de antes; se ocupado, o mesmo com um sufixo sorteado
+            if ID_OK.match(bid):   # um "con_..." posto à mão na lixeira volta como "con-xxxx"
+                yield bid
+            while True:
+                yield f"{bid[:55]}-{secrets.token_hex(4)}"
+
+        with id_publicavel(candidatos()) as novo:
+            # o quadro vai primeiro, numa troca dentro do mesmo disco (ou foi, ou ficou na lixeira com a miniatura);
+            # a miniatura vai depois e, se não for, sai. Antes ela ia primeiro e, se o quadro não fosse e a volta
+            # dela também falhasse, ficava solta na galeria ocupando o id (auditoria da rc.5)
+            try:
+                os.replace(origem, arq_quadro(novo))
+            except OSError as e:
+                registrar(e)
+                raise
+            mover_miniatura(arq_lixeira(nome, ".png"), arq_quadro(novo, ".png"))
+        return novo
 
 
 # ---------------- agentes de IA (servidor MCP em mcp/giz_livre_mcp.py) ----------------
@@ -2689,7 +3005,7 @@ def duplicar_quadro_agente(bid: str, spec: dict) -> dict:
         itens.append(c)
     board = {k: v for k, v in origem.items() if k not in ("items", "marcadores", "_mkv", "_rev", "_meta", "trazido_de")}
     board.update({"title": titulo, "items": itens, "criado_por": "agente", "updated": int(time.time() * 1000), "_rev": 1})
-    pasta = nome_pasta(spec.get("pasta")) if spec.get("pasta") is not None else nome_pasta(origem.get("folder"))
+    pasta = pasta_do_agente(spec.get("pasta")) if spec.get("pasta") is not None else nome_pasta(origem.get("folder"))
     board.pop("folder", None)
     if pasta:
         board["folder"] = pasta
@@ -2888,7 +3204,7 @@ def esperar_comando(janela: str) -> dict | None:
             if fila:
                 return fila.pop(0)
             falta = fim - time.time()
-            if falta <= 0:
+            if falta <= 0 or SAINDO:
                 return None
             VIVO_COND.wait(min(falta, 5))
 
@@ -2961,7 +3277,7 @@ def criar_quadro_agente(spec: dict) -> dict:
     if padrao not in indice()["folha_ids"]:
         raise RecusaAgente("fundo.padrao: folha inexistente; algumas: none, grid, lines, notebook, cartesian, dots")
     board["background"] = {"color": cor_agente(fundo, padrao="#ffffff"), "pattern": padrao}
-    pasta = nome_pasta(spec.get("pasta"))
+    pasta = pasta_do_agente(spec.get("pasta") or "")
     if pasta:
         board["folder"] = pasta
     board["updated"] = int(time.time() * 1000)
@@ -3260,7 +3576,7 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
             itens = [pendente_pdf(L, 0, True)]
         board = {"version": 2, "title": titulo, "criado_por": "agente", "items": itens, "layout": L,
                  "background": {"color": "#ffffff", "pattern": "none"}, "updated": agora, "_rev": 1}
-        p = nome_pasta(pasta)
+        p = pasta_do_agente(pasta or "")
         if p:
             board["folder"] = p
 
@@ -3484,7 +3800,10 @@ def quadro_do_pacote(dados: bytes, bid: str = "") -> dict:
     if not isinstance(board.get("background"), dict):
         board["background"] = {"color": "#ffffff", "pattern": "none"}
     board["title"] = str(board.get("title") or "Sem título")[:200]
-    pasta = nome_pasta(board.get("folder"))
+    try:   # pastas aninhadas: caminho com parte vazia, "." ou ".." (ou mais de 5 níveis) não entra; o quadro vem sem pasta
+        pasta = caminho_pasta(board.get("folder") or "")
+    except ValueError:
+        pasta = ""
     if pasta:
         board["folder"] = pasta
     else:

@@ -382,6 +382,24 @@ export function temPendente() { return failedSnaps.size > 0 || !!(S && (dirtyVer
 // V1 (pacote 1.18): PDF importado por um agente de IA. O arquivo ficou guardado no programa; aqui o pdf.js desenha as
 // páginas, como na importação manual, numa entrada só do Desfazer. Se o professor fechar o quadro antes do fim, nada se
 // perde: o pendente continua no quadro e o desenho recomeça na próxima abertura
+// 01/12/2026 (aviso "Failed to fetch" no PC do professor): o PDF que o agente acabou de gravar pode estar preso por um
+// instante (OneDrive sincronizando, antivírus verificando). A leitura tenta de novo algumas vezes; se não der, o aviso diz
+// o que fazer, nunca o erro cru do navegador, e o pendente fica no quadro para a próxima abertura
+const ESPERAS_PDF_AGENTE = [800, 2000, 4000];
+async function lerPdfDoAgente(arquivo) {
+  for (let n = 0; ; n++) {
+    let r = null;
+    try { r = await wfetch('/api/pdf-pendente/' + arquivo); } catch (e) { if (n >= (globalThis.gizSemNovaTentativa ? 0 : ESPERAS_PDF_AGENTE.length)) throw new FalhaPdfAgente('rede'); }
+    if (r?.ok) return r.blob();
+    if (r && r.status === 404) throw new Error('o arquivo do PDF não está mais no computador');
+    if (r && r.status !== 503 && r.status < 500) throw new Error('não consegui ler o PDF');
+    if (n >= (globalThis.gizSemNovaTentativa ? 0 : ESPERAS_PDF_AGENTE.length)) throw new FalhaPdfAgente(r ? 'preso' : 'rede');
+    await new Promise(ok => setTimeout(ok, ESPERAS_PDF_AGENTE[n]));
+  }
+}
+class FalhaPdfAgente extends Error {}
+const AVISO_PDF_AGENTE_DEPOIS = 'Não consegui ler agora o PDF que o agente de IA importou (o arquivo pode estar sendo sincronizado pelo OneDrive ou verificado pelo antivírus). Nada se perdeu: feche este quadro e abra de novo daqui a um minuto, que as páginas são desenhadas então.';
+
 async function montarPdfsDoAgente(alvo) {
   const lista = pdfsPendentes(alvo.items);
   if (!lista.length) return;
@@ -392,9 +410,7 @@ async function montarPdfsDoAgente(alvo) {
     for (const p of lista) {
       // F4 (26/11/2026): também imagem WEBP, GIF ou BMP (o servidor não converte), que vira uma página
       const img = ['webp', 'gif', 'bmp'].includes(p.imagem) ? p.imagem : null, arquivo = p.pdf + (img ? '.' + img : '');
-      const r = await wfetch('/api/pdf-pendente/' + arquivo);
-      if (!r.ok) throw new Error(r.status === 404 ? 'o arquivo do PDF não está mais no computador' : 'não consegui ler o PDF');
-      const file = new File([await r.blob()], p.nome || (img ? 'agente.' + img : 'agente.pdf'), { type: img ? 'image/' + img : 'application/pdf' });
+      const file = new File([await lerPdfDoAgente(arquivo)], p.nome || (img ? 'agente.' + img : 'agente.pdf'), { type: img ? 'image/' + img : 'application/pdf' });
       const { size, srcs, sizes } = img ? await slidesFromImages([file], m => { if (S === alvo) diz(m + ' (imagem do agente de IA)'); })
         : await slidesFromPdf(file, m => { if (S === alvo) diz(m + ' (PDF do agente de IA)'); }, Array.isArray(p.paginas) ? p.paginas : null);
       if (S !== alvo) return;   // fechou o quadro: o pendente fica e volta na próxima abertura
@@ -419,7 +435,9 @@ async function montarPdfsDoAgente(alvo) {
       toast(img ? 'A imagem do agente de IA virou página do quadro' : `${srcs.length} página(s) do PDF do agente de IA no quadro`, 'comum');
     }
   } catch (e) {
-    if (S === alvo) toast('Não foi possível desenhar o PDF do agente de IA: ' + e.message, 'grave');
+    // "Failed to fetch" (TypeError do navegador) também é falha de leitura passageira: o mesmo aviso, sem o texto cru
+    if (S === alvo) toast(e instanceof FalhaPdfAgente || e instanceof TypeError ? AVISO_PDF_AGENTE_DEPOIS
+      : 'Não foi possível desenhar o PDF do agente de IA: ' + e.message + '. O quadro continua como estava; abra-o de novo para tentar outra vez.', 'grave');
   } finally { aviso.remove(); }
 }
 

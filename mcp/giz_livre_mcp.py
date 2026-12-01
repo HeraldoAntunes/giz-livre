@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSAO = "1.21.0"
+VERSAO = "1.21.1"
 PROTOCOLOS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CONGELADO = getattr(sys, "frozen", False)
 RAIZ = Path(sys.executable).resolve().parent if CONGELADO else Path(__file__).resolve().parent.parent
@@ -211,11 +211,15 @@ def ferramenta(nome, descricao, props, obrig=(), leitura=False):
                             "openWorldHint": False}}
 
 
+PASTA_DESC = ("pasta da galeria; pastas dentro de pastas com / entre os níveis (ex.: Física/2026/Turma A), até 5 "
+              "níveis e 80 caracteres por nome; parte vazia, \".\" e \"..\" são recusados")
+
 FERRAMENTAS = [
     ferramenta("estado_giz_livre", "Versão do Giz Livre, nível de permissão escolhido pelo professor e quadros abertos "
                "agora na tela (que não aceitam gravação).", {}, leitura=True),
     ferramenta("listar_quadros", "Lista os quadros da galeria (o editado mais recente primeiro).", {
-        "pasta": {"type": "string", "description": "só os quadros desta pasta da galeria"},
+        "pasta": {"type": "string", "description": "só os quadros desta pasta da galeria (caminho, ex.: Física/2026)"},
+        "subpastas": {"type": "boolean", "description": "com pasta: também os quadros das pastas de dentro dela"},
         "busca": {"type": "string", "description": "parte do título"},
         "limite": {"type": "integer", "minimum": 1, "maximum": 200}}, leitura=True),
     ferramenta("ler_quadro", "Lê um quadro: páginas, fundo e itens. `resumo` troca pontos e imagens por contagens.", {
@@ -223,7 +227,7 @@ FERRAMENTAS = [
     ferramenta("criar_quadro", "Cria um quadro novo na galeria. Formatos: infinito, a4 (retrato), a4l (paisagem), "
                "a3l, s169 (slide 16:9), s43 (slide 4:3).", {
         "titulo": {"type": "string", "minLength": 1, "maxLength": 200},
-        "pasta": {"type": "string", "description": "pasta da galeria (ex.: a disciplina)"},
+        "pasta": {"type": "string", "description": PASTA_DESC},
         "formato": {"type": "string", "enum": ["infinito", "a4", "a4l", "a3l", "s169", "s43"]},
         "paginas": {"type": "integer", "minimum": 1, "maximum": 200},
         "fundo": {"type": "object", "properties": {"cor": COR, "padrao": {"type": "string", "description":
@@ -306,7 +310,7 @@ FERRAMENTAS += [
                                                      "nem pasta de rede)"},
         "quadro": {"type": "string", "description": "acrescentar no fim deste quadro (vazio: quadro novo)"},
         "titulo": {"type": "string", "maxLength": 200, "description": "título do quadro novo (padrão: nome do arquivo)"},
-        "pasta": {"type": "string", "description": "pasta da galeria do quadro novo"},
+        "pasta": {"type": "string", "description": "pasta da galeria do quadro novo; " + PASTA_DESC},
         "paginas": {"type": "string", "description": "só estas páginas, ex.: 1-5,8 (vazio: todas); só para PDF e "
                                                      "PowerPoint"}}, ["caminho"]),
     ferramenta("ver_pagina", "Mostra uma página de um quadro com páginas: a imagem importada (o slide ou a página do "
@@ -339,11 +343,12 @@ FERRAMENTAS += [
         "quadro": QUADRO, "acao": {"type": "string", "enum": ["apagar", "duplicar", "mover"]},
         "pagina": {"type": "integer", "minimum": 1}, "para": {"type": "integer", "minimum": 1, "description": "mover: a nova posição"}},
         ["quadro", "acao", "pagina"]),
-    ferramenta("mover_para_pasta", "Põe um quadro numa pasta da galeria (a pasta nasce ao receber o quadro); pasta vazia "
-               "tira da pasta.", {"quadro": QUADRO, "pasta": {"type": "string", "maxLength": 80}}, ["quadro", "pasta"]),
+    ferramenta("mover_para_pasta", "Põe um quadro numa pasta da galeria (a pasta e as de cima nascem ao receber o "
+               "quadro); pasta vazia tira da pasta.", {"quadro": QUADRO, "pasta": {"type": "string", "maxLength": 404,
+                                                                                     "description": PASTA_DESC}}, ["quadro", "pasta"]),
     ferramenta("duplicar_quadro", "Faz uma cópia de um quadro (itens com ids novos, sem os marcadores), como quadro do "
                "agente.", {"quadro": QUADRO, "titulo": {"type": "string", "maxLength": 200, "description": "padrão: o título + (cópia)"},
-                           "pasta": {"type": "string", "description": "padrão: a mesma pasta"}}, ["quadro"]),
+                           "pasta": {"type": "string", "description": "padrão: a mesma pasta; " + PASTA_DESC}}, ["quadro"]),
     ferramenta("esconder_itens", "Esconde itens até a aula: somem do quadro, ficam salvos e aparecem um de cada vez "
                "com Revelar (R na apresentação), na ordem da lista. `mostrar: true` mostra de novo. Nível 4.", {
         "quadro": QUADRO, "ids": {"type": "array", "minItems": 1, "maxItems": 500, "items": ID_ITEM},
@@ -411,7 +416,8 @@ def executar(cli: Cliente, nome: str, a: dict) -> dict:
     if nome == "estado_giz_livre":
         return cli.pedir("GET", "estado")
     if nome == "listar_quadros":
-        return cli.pedir("GET", "quadros", consulta={k: a.get(k) for k in ("pasta", "busca", "limite")})
+        return cli.pedir("GET", "quadros", consulta={**{k: a.get(k) for k in ("pasta", "busca", "limite")},
+                                                **({"subpastas": "1"} if a.get("subpastas") else {})})
     if nome == "listar_formas":
         return cli.pedir("GET", "formas", consulta={k: a.get(k) for k in ("busca", "grupo", "limite")})
     if nome == "listar_modelos":

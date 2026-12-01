@@ -48,6 +48,12 @@ Windows Ink* no driver.
   `.pptx`, o computador precisa do PowerPoint ou do LibreOffice (gratuito; com ele, efeitos e algumas fontes podem
   mudar); PDF funciona sempre.
 
+**Pastas:** **Nova pasta** cria uma pasta na galeria; dentro de uma pasta, cria outra dentro dela (até 5 níveis, por
+exemplo Física › 2026 › Turma A). O caminho no alto da galeria volta a qualquer nível. Arraste o cartão de um quadro ou
+de uma pasta até outra pasta (ou até um nível do caminho) para mudar de lugar; o aviso traz **Desfazer**. No **…** da
+pasta: renomear, mover pela árvore, remover a pasta (o que tem dentro sobe um nível) ou mandá-la para a lixeira com tudo
+o que tem dentro (na **Lixeira**, **Restaurar a pasta** devolve tudo ao mesmo lugar).
+
 ## 4. Na aula
 | Quero… | Como |
 |---|---|

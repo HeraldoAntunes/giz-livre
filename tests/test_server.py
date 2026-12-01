@@ -3899,5 +3899,544 @@ class ArquivoPresoTests(unittest.TestCase):
         self.assertEqual(cont["n"], 1)
 
 
+@unittest.skipUnless(os.name == "nt", "arquivo preso pelo OneDrive ou antivírus: comportamento do Windows")
+class PdfDoAgentePresoTests(unittest.TestCase):
+    """01/12/2026: no PC do professor, abrir um quadro com o PDF do agente deu "Failed to fetch". Com o arquivo preso (o
+    OneDrive ou o antivírus segurando o PDF recém-gravado), a leitura dava PermissionError sem tratamento e o servidor
+    fechava a conexão sem resposta. Agora tenta de novo e, se continuar preso, responde 503 em JSON."""
+    SHA = "b" * 40
+
+    @classmethod
+    def setUpClass(cls):
+        import ctypes
+        from ctypes import wintypes
+        cls.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        cls.k.CreateFileW.restype = wintypes.HANDLE
+        cls.k.CloseHandle.argtypes = [wintypes.HANDLE]
+        cls.temp = tempfile.TemporaryDirectory(prefix="giz-preso-")
+        cls.dados = Path(cls.temp.name)
+        (cls.dados / "agente-pdf").mkdir()
+        cls.pdf = cls.dados / "agente-pdf" / (cls.SHA + ".pdf")
+        cls.pdf.write_bytes(b"%PDF-1.4 sintetico")
+        (cls.dados / "q1.json").write_text(json.dumps({"title": "q", "items": [{"id": "p", "type": "pendente", "gera": "pdf",
+                                                      "pdf": cls.SHA, "x": 0, "y": 0, "w": 10, "h": 10}]}), encoding="utf-8")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cls.base = f"http://127.0.0.1:{port}"
+        cls.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sem-janela", "--porta", str(port),
+                                     "--dados", cls.temp.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                cls.token = json.loads((cls.dados / ".agente" / "conexao.json").read_text(encoding="utf-8"))["token"]
+                urllib.request.urlopen(cls.base + "/api/info", timeout=1).read()
+                return
+            except (OSError, ValueError):
+                time.sleep(.1)
+        cls.proc.terminate(); cls.proc.wait(); cls.temp.cleanup()
+        raise RuntimeError("Servidor temporário não abriu")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate(); cls.proc.wait()
+        cls.temp.cleanup()
+
+    def prender(self, arq=None):   # como o antivírus: abre o arquivo sem deixar ninguém mais ler
+        h = self.k.CreateFileW(str(arq or self.pdf), 0x80000000, 0, None, 3, 0x80, None)
+        self.assertNotEqual(h, (1 << 64) - 1)   # INVALID_HANDLE_VALUE
+        return h
+
+    def pedir(self):
+        req = urllib.request.Request(self.base + "/api/pdf-pendente/" + self.SHA, headers={"X-Lousa": self.token})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_preso_o_tempo_todo_responde_503_em_vez_de_fechar_a_conexao(self):
+        h = self.prender()
+        try:
+            code, corpo = self.pedir()   # antes: http.client.RemoteDisconnected (no navegador, "Failed to fetch")
+        finally:
+            self.k.CloseHandle(h)
+        self.assertEqual(code, 503)
+        self.assertTrue(corpo["preso"])
+
+    def test_preso_por_um_instante_a_leitura_espera_e_entrega(self):
+        h = self.prender()
+        solta = threading.Timer(0.5, self.k.CloseHandle, (h,))
+        solta.start()
+        code, corpo = self.pedir()
+        solta.join()
+        self.assertEqual((code, corpo), (200, b"%PDF-1.4 sintetico"))
+
+    def test_erro_sem_tratamento_em_outra_rota_tambem_responde(self):
+        # a rede de proteção geral: um erro que escapa de qualquer rota vira resposta em JSON, nunca conexão fechada
+        (self.dados / "assets").mkdir(exist_ok=True)
+        img = self.dados / "assets" / ("c" * 40 + ".png")
+        img.write_bytes(b"PNG sintetico")
+        h = self.prender(img)
+        try:
+            req = urllib.request.Request(self.base + "/assets/" + img.name, headers={"X-Lousa": self.token})
+            with self.assertRaises(urllib.error.HTTPError) as erro:
+                urllib.request.urlopen(req, timeout=10).close()
+        finally:
+            self.k.CloseHandle(h)
+        with erro.exception as e:
+            self.assertEqual(e.code, 503)
+            self.assertTrue(json.loads(e.read())["preso"])
+
+
+class SaidaComIaEsperandoTests(unittest.TestCase):
+    """01/12/2026: o diário do PC do professor mostrou "saindo com 1 gravação(ões) ainda em andamento depois de 15 s"
+    ao fechar o Giz. Era o laço em que a página espera comandos da IA (POST /api/agente-vivo/fila, aberto até 25 s),
+    contado como gravação. Fechar não espera mais por ele, reabrir logo acha o servidor novo, e uma gravação de verdade
+    em andamento continua sendo esperada."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="giz-saida-")
+        self.dados = Path(self.temp.name) / "quadros"
+        self.dados.mkdir()
+        self.log = Path(self.temp.name) / "giz-livre.log"   # o diário fica ao lado da pasta dos quadros
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate(); p.wait()
+        self.temp.cleanup()
+
+    def abrir(self):
+        env = {k: v for k, v in os.environ.items() if k != "GIZ_SEM_DIARIO"}   # este teste lê o diário (o da pasta temporária)
+        con = self.dados / ".agente" / "conexao.json"
+        antes = con.read_text(encoding="utf-8") if con.exists() else None
+        p = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sem-janela", "--porta", str(self.port),
+                              "--dados", str(self.dados)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        self.procs.append(p)
+        for _ in range(150):
+            try:
+                txt = con.read_text(encoding="utf-8")
+                if txt != antes:
+                    token = json.loads(txt)["token"]
+                    info = json.loads(urllib.request.urlopen(self.base + "/api/info", timeout=1).read())
+                    return p, token, info
+            except (OSError, ValueError):
+                pass
+            time.sleep(.1)
+        raise RuntimeError("Servidor temporário não abriu")
+
+    def post(self, rota, corpo, token, timeout=40):
+        req = urllib.request.Request(self.base + rota, data=json.dumps(corpo).encode(), method="POST",
+                                     headers={"X-Lousa": token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_fechar_com_a_ia_esperando_nao_segura_a_saida_e_reabrir_acha_o_novo(self):
+        p, token, _ = self.abrir()
+        req = urllib.request.Request(self.base + "/api/agentes", data=json.dumps({"ligado": True, "nivel": 4}).encode(),
+                                     method="PUT", headers={"X-Lousa": token, "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+        resposta = {}
+        laco = threading.Thread(target=lambda: resposta.update(r=self.post("/api/agente-vivo/fila", {"janela": "janelaTeste"}, token)))
+        laco.start()
+        time.sleep(1.0)   # a página está esperando comandos da IA
+        self.assertTrue(laco.is_alive())
+        t0 = time.time()
+        self.post("/api/sair", {}, token, timeout=10)
+        p.wait(timeout=20)
+        saiu_em = time.time() - t0
+        laco.join(timeout=10)
+        self.assertLess(saiu_em, 5, f"a saída esperou {saiu_em:.1f} s")
+        self.assertEqual(resposta.get("r", (None, {}))[1].get("comando", "x"), None, resposta)   # liberada com "nada"
+        diario = self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+        self.assertNotIn("saindo com", diario)
+        # reabrir logo: a porta está livre e quem responde é o servidor novo (outro código de acesso)
+        p2, token2, info = self.abrir()
+        self.assertNotEqual(token2, token)
+        self.assertEqual(self.post("/api/agentes-teste-inexistente", {}, token2)[0], 404)   # o novo aceita o código novo
+        self.post("/api/sair", {}, token2, timeout=10)
+        p2.wait(timeout=20)
+
+    def test_gravacao_de_verdade_em_andamento_continua_sendo_esperada(self):
+        p, token, _ = self.abrir()
+        corpo = json.dumps({"board": {"title": "Gravado na saída", "items": []}}).encode()
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.sendall((f"PUT /api/boards/nasaida HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Lousa: {token}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(corpo)}\r\n\r\n").encode() + corpo[:10])
+        time.sleep(0.5)   # a gravação começou e o corpo ainda está chegando
+        self.post("/api/sair", {}, token, timeout=10)
+        time.sleep(2)
+        self.assertIsNone(p.poll(), "o servidor saiu no meio de uma gravação de verdade")
+        s.sendall(corpo[10:])
+        resposta = s.recv(4096)
+        s.close()
+        p.wait(timeout=20)
+        self.assertIn(b" 200 ", resposta.split(b"\r\n", 1)[0] + b" ")
+        self.assertEqual(json.loads((self.dados / "nasaida.json").read_text(encoding="utf-8"))["title"], "Gravado na saída")
+
+
+class KeepAliveTests(unittest.TestCase):
+    """01/12/2026: o servidor fala HTTP/1.1 com keep-alive (em HTTP/1.0, centenas de conexões fechadas pelo servidor
+    deixavam portas em TIME_WAIT e uma conexão nova falhava: o "Failed to fetch" do PDF do agente). Garantias: a
+    conexão é reaproveitada; toda resposta diz o tamanho ou fecha; corpo recusado antes de ser lido fecha a conexão
+    (os bytes que sobraram não viram o pedido seguinte); conexão ociosa fecha sozinha; a saída não espera por ela."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="giz-keepalive-")
+        self.dados = Path(self.temp.name) / "quadros"
+        self.dados.mkdir()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sem-janela", "--porta", str(self.port),
+                                      "--dados", str(self.dados)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env={**os.environ, "GIZ_OCIOSA_S": "60" if "saida" in self._testMethodName else "1.5"})   # a saída: ociosa de verdade
+        for _ in range(150):
+            try:
+                self.token = json.loads((self.dados / ".agente" / "conexao.json").read_text(encoding="utf-8"))["token"]
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/info", timeout=1).read()
+                return
+            except (OSError, ValueError):
+                time.sleep(.1)
+        raise RuntimeError("Servidor temporário não abriu")
+
+    def tearDown(self):
+        if self.proc.poll() is None:
+            self.proc.terminate(); self.proc.wait()
+        self.temp.cleanup()
+
+    def bruto(self, dados: bytes, ate_fechar=True, espera=5.0) -> bytes:
+        """Manda bytes crus numa conexão só e junta a resposta até o servidor fechar (ou até `espera`)."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=espera) as c:
+            c.sendall(dados)
+            out = b""
+            fim = time.time() + espera
+            while time.time() < fim:
+                try:
+                    pedaco = c.recv(65536)
+                except socket.timeout:
+                    break
+                if not pedaco:
+                    return out + b"<FECHOU>"
+                out += pedaco
+                if not ate_fechar:
+                    break
+            return out
+
+    def test_a_conexao_e_reaproveitada(self):
+        con = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        con.request("GET", "/api/info", headers={"X-Lousa": self.token})
+        r1 = con.getresponse(); r1.read()
+        sock1 = con.sock
+        con.request("GET", "/api/boards", headers={"X-Lousa": self.token})
+        r2 = con.getresponse(); r2.read()
+        self.assertEqual((r1.status, r2.status, r1.version), (200, 200, 11))
+        self.assertIs(con.sock, sock1, "abriu outra conexão em vez de reaproveitar")
+        con.close()
+
+    def test_corpo_recusado_antes_de_ler_fecha_a_conexao(self):
+        # pedido 1: sem o código de acesso (recusado antes de ler o corpo); o corpo dele parece um pedido HTTP
+        lixo = b"GET /api/boards HTTP/1.1\r\nHost: x\r\n\r\n"
+        p1 = (f"PUT /api/boards/abc HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
+              f"Content-Length: {len(lixo)}\r\n\r\n").encode() + lixo
+        p2 = f"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode()
+        out = self.bruto(p1 + p2)
+        cab = out.split(b"\r\n\r\n", 1)[0].lower()
+        self.assertIn(b"connection: close", cab)
+        self.assertTrue(out.endswith(b"<FECHOU>"))
+        self.assertEqual(out.count(b"HTTP/1."), 1, out[:400])   # o corpo sobrando não virou um segundo pedido
+
+    def test_corpo_grande_demais_fecha_a_conexao(self):
+        p1 = (f"POST /api/assets HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Lousa: {self.token}\r\n"
+              f"Content-Type: image/png\r\nContent-Length: {500 * 1024 * 1024}\r\n\r\n").encode() + b"x" * 1000
+        out = self.bruto(p1)
+        self.assertIn(b" 413 ", out.split(b"\r\n", 1)[0] + b" ")
+        self.assertIn(b"connection: close", out.lower())
+        self.assertTrue(out.endswith(b"<FECHOU>"))
+
+    def test_resposta_sem_tamanho_fecha_em_vez_de_travar(self):
+        # imagem que não existe: o servidor responde 404 sem corpo nem tamanho; a página não pode ficar esperando
+        t0 = time.time()
+        out = self.bruto(f"GET /assets/{'d' * 40}.png HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Lousa: {self.token}\r\n\r\n".encode())
+        self.assertIn(b" 404 ", out.split(b"\r\n", 1)[0] + b" ")
+        self.assertTrue(out.endswith(b"<FECHOU>"))
+        self.assertLess(time.time() - t0, 1.2)   # fechou logo, não por tempo da conexão ociosa
+        # host estranho (403 sem corpo): idem
+        out = self.bruto(b"GET /api/info HTTP/1.1\r\nHost: outro.exemplo\r\n\r\n")
+        self.assertIn(b" 403 ", out.split(b"\r\n", 1)[0] + b" ")
+        self.assertTrue(out.endswith(b"<FECHOU>"))
+
+    def test_conexao_ociosa_fecha_sozinha(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as c:
+            c.sendall(f"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode())
+            t0 = time.time()
+            resto = b""
+            while True:
+                pedaco = c.recv(65536)
+                if not pedaco:
+                    break
+                resto += pedaco
+            self.assertIn(b"200", resto.split(b"\r\n", 1)[0])
+            self.assertTrue(1.0 < time.time() - t0 < 6, time.time() - t0)   # GIZ_OCIOSA_S=1,5 no teste (60 s de verdade)
+
+    def test_a_saida_nao_espera_conexao_ociosa(self):
+        ociosa = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        ociosa.sendall(f"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode())
+        ociosa.recv(65536)   # a resposta veio; a conexão fica aberta e parada
+        t0 = time.time()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/sair", data=b"{}", method="POST",
+                                     headers={"X-Lousa": self.token, "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5).read()
+        self.proc.wait(timeout=20)
+        self.assertLess(time.time() - t0, 5)
+        ociosa.close()
+
+
+class PastasAninhadasTests(unittest.TestCase):
+    """Pastas dentro de pastas (01/12/2026): o `folder` do quadro é um caminho com "/". Quadros antigos abrem iguais (sem
+    migração); renomear, mover e mandar para a lixeira levam tudo o que está dentro; a galeria e o agente não passam
+    caminho com parte vazia, "." ou "..", nem mais de 5 níveis."""
+    ANTIGOS = {"antigo1": "Disciplina antiga", "antigo2": "Física 1", "antigo3": "Com / barra", "antigo4": ""}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="giz-pastas-")
+        cls.dados = Path(cls.temp.name)
+        # dados antigos sintéticos, gravados como uma versão anterior gravava (antes de o servidor abrir)
+        for bid, pasta in cls.ANTIGOS.items():
+            b = {"version": 2, "title": "Quadro " + bid, "items": [{"id": "t1", "type": "text", "x": 1, "y": 2, "text": "oi"}],
+                 "updated": 1700000000000, "_rev": 3}
+            if pasta:
+                b["folder"] = pasta
+            (cls.dados / f"{bid}.json").write_text(json.dumps(b, ensure_ascii=False), encoding="utf-8")
+        cls.bytes_antigos = {bid: (cls.dados / f"{bid}.json").read_bytes() for bid in cls.ANTIGOS}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cls.base = f"http://127.0.0.1:{port}"
+        cls.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sem-janela", "--porta", str(port),
+                                     "--dados", cls.temp.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                cls.token = json.loads((cls.dados / ".agente" / "conexao.json").read_text(encoding="utf-8"))["token"]
+                urllib.request.urlopen(cls.base + "/api/info", timeout=1).read()
+                break
+            except (OSError, ValueError):
+                time.sleep(.1)
+        else:
+            cls.proc.terminate(); cls.proc.wait(); cls.temp.cleanup()
+            raise RuntimeError("Servidor temporário não abriu")
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.http("/api/sair", "POST", {}, {"X-Lousa": cls.token})
+            cls.proc.wait(timeout=10)
+        finally:
+            if cls.proc.poll() is None:
+                cls.proc.terminate(); cls.proc.wait()
+            cls.temp.cleanup()
+
+    @classmethod
+    def http(cls, path, method="GET", data=None, headers=None):
+        h = {"Content-Type": "application/json", **(headers or {})}
+        body = json.dumps(data).encode() if data is not None else None
+        req = urllib.request.Request(cls.base + path, data=body, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                raw = e.read()
+                try: return e.code, json.loads(raw)
+                except ValueError: return e.code, raw.decode("utf-8", errors="replace")
+
+    def pagina(self, path, method="GET", data=None):
+        return self.http(path, method, data, {"X-Lousa": self.token})
+
+    def agente(self, path, method="GET", data=None):
+        tok = (self.dados / ".agente" / "token").read_text(encoding="utf-8").strip()
+        return self.http("/api/agente/" + path, method, data, {"X-Agente": tok})
+
+    def criar(self, bid, pasta=""):
+        b = {"title": "Q " + bid, "items": []}
+        if pasta:
+            b["folder"] = pasta
+        code, r = self.pagina("/api/boards/" + bid, "PUT", {"board": b})
+        self.assertEqual(code, 200, r)
+
+    def pastas(self):
+        return {b["id"]: b.get("folder", "") for b in self.pagina("/api/boards")[1]}
+
+    def test_01_quadros_antigos_abrem_iguais_sem_migracao(self):
+        lista = self.pastas()
+        self.assertEqual(lista["antigo1"], "Disciplina antiga")
+        self.assertEqual(lista["antigo2"], "Física 1")
+        self.assertEqual(lista["antigo4"], "")
+        # risco aceito pela gestão (D1): o nome antigo com "/" aparece aninhado; nada se perde
+        self.assertEqual(lista["antigo3"], "Com/barra")
+        for bid in self.ANTIGOS:   # listar não regrava nada
+            self.assertEqual((self.dados / f"{bid}.json").read_bytes(), self.bytes_antigos[bid], bid)
+        code, b = self.pagina("/api/boards/antigo1")
+        self.assertEqual((code, b["folder"], b["title"], len(b["items"])), (200, "Disciplina antiga", "Quadro antigo1", 1))
+        b["items"].append({"id": "t2", "type": "text", "x": 5, "y": 5, "text": "novo"})
+        code, r = self.pagina("/api/boards/antigo1", "PUT", {"board": b})
+        self.assertEqual((code, r["folder"]), (200, "Disciplina antiga"))
+
+    def test_02_salvar_nunca_guarda_parte_vazia_ponto_ou_ponto_ponto(self):
+        # quem salva o quadro inteiro (versão antiga, arquivo importado) não perde o quadro: a pasta é limpa
+        self.criar("limpo", "A//B/./../C")
+        self.assertEqual(self.pastas()["limpo"], "A/B/C")
+        self.assertNotIn("..", json.loads((self.dados / "limpo.json").read_text(encoding="utf-8"))["folder"])
+
+    def test_03_galeria_recusa_caminho_invalido(self):
+        self.criar("ruim")
+        for ruim in ("/A", "A/", "A//B", ".", "..", "A/../B", "A/./B", "1/2/3/4/5/6", "x" * 81):
+            code, r = self.pagina("/api/folder/ruim", "PUT", {"folder": ruim})
+            self.assertEqual(code, 400, (ruim, r))
+        self.assertEqual(self.pastas()["ruim"], "")
+        code, r = self.pagina("/api/folder/ruim", "PUT", {"folder": "1/2/3/4/5"})
+        self.assertEqual((code, r["folder"]), (200, "1/2/3/4/5"))
+
+    def test_04_mover_e_renomear_levam_tudo_que_esta_dentro(self):
+        self.criar("m1", "Fis"); self.criar("m2", "Fis/2026"); self.criar("m3", "Fis/2026/Turma A"); self.criar("m4", "Fisica")
+        code, r = self.pagina("/api/pasta/mover", "POST", {"de": "Fis", "para": "Cursos/Física"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(sorted(r["movidos"]), [["m1", "Fis"], ["m2", "Fis/2026"], ["m3", "Fis/2026/Turma A"]])
+        p = self.pastas()
+        self.assertEqual((p["m1"], p["m2"], p["m3"], p["m4"]),
+                         ("Cursos/Física", "Cursos/Física/2026", "Cursos/Física/2026/Turma A", "Fisica"))   # "Fisica" não é filha de "Fis"
+        # renomear: mesma mãe, nome novo
+        code, r = self.pagina("/api/pasta/mover", "POST", {"de": "Cursos/Física/2026", "para": "Cursos/Física/Ano 2026"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(self.pastas()["m3"], "Cursos/Física/Ano 2026/Turma A")
+        # nome repetido no destino: as duas se juntam (a galeria confirma antes)
+        self.criar("m5", "Cursos/Química")
+        self.assertEqual(self.pagina("/api/pasta/mover", "POST", {"de": "Cursos/Química", "para": "Cursos/Física"})[0], 200)
+        self.assertEqual(self.pastas()["m5"], "Cursos/Física")
+
+    def test_05_pasta_nao_vai_para_dentro_dela_nem_estoura_os_niveis(self):
+        self.criar("n1", "P/Q/R")
+        code, r = self.pagina("/api/pasta/mover", "POST", {"de": "P", "para": "P/Q/P"})
+        self.assertEqual(code, 400, r)
+        self.assertIn("dentro dela mesma", r["erro"])
+        self.criar("n2", "Z1/Z2/Z3")
+        # P tem 3 níveis (P/Q/R); dentro de Z1/Z2/Z3 só sobram 2: não cabe, e nada muda
+        code, r = self.pagina("/api/pasta/mover", "POST", {"de": "P", "para": "Z1/Z2/Z3/P"})
+        self.assertEqual(code, 400, r)
+        self.assertIn("só sobram 2", r["erro"])
+        self.assertIn("Nada foi mudado", r["erro"])
+        self.assertEqual(self.pastas()["n1"], "P/Q/R")
+        # a pasta vazia de dentro que a galeria conhece também conta
+        self.criar("n3", "V")
+        code, r = self.pagina("/api/pasta/mover", "POST", {"de": "V", "para": "Z1/Z2/Z3/V", "vazias": ["V/a/b"]})
+        self.assertEqual(code, 400, r)
+        self.assertEqual(self.pagina("/api/pasta/mover", "POST", {"de": "V", "para": "Z1/Z2/Z3/V"})[0], 200)
+
+    def test_06_pasta_para_a_lixeira_e_volta_inteira(self):
+        self.criar("l1", "Lixo"); self.criar("l2", "Lixo/Sub"); self.criar("l3", "Lixeira não")
+        code, r = self.pagina("/api/pasta/lixeira", "POST", {"caminho": "Lixo", "vazias": ["Lixo/Vazia", "Outra"],
+                                                            "aparencia": {"Lixo": {"cor": "#c50f1f"}, "Outra": {"cor": "#107c10"}}})
+        self.assertEqual((code, r["quadros"]), (200, 2), r)
+        p = self.pastas()
+        self.assertNotIn("l1", p); self.assertNotIn("l2", p); self.assertEqual(p["l3"], "Lixeira não")
+        grupos = self.pagina("/api/lixeira/pastas")[1]
+        g = next(x for x in grupos if x["grupo"] == r["grupo"])
+        self.assertEqual((g["caminho"], len(g["nomes"]), g["vazias"]), ("Lixo", 2, ["Lixo/Vazia"]))
+        self.assertEqual(g["aparencia"], {"Lixo": {"cor": "#c50f1f"}})
+        # nada se apaga de vez: os dois estão na lixeira comum também
+        self.assertEqual({t["id"] for t in self.pagina("/api/lixeira")[1]} >= {"l1", "l2"}, True)
+        code, r2 = self.pagina("/api/lixeira/restaurar-pasta", "POST", {"grupo": r["grupo"]})
+        self.assertEqual(code, 200, r2)
+        self.assertEqual((sorted(r2["quadros"]), r2["vazias"]), (["l1", "l2"], ["Lixo/Vazia"]))
+        p = self.pastas()
+        self.assertEqual((p["l1"], p["l2"]), ("Lixo", "Lixo/Sub"))
+        self.assertFalse(any(x["grupo"] == r["grupo"] for x in self.pagina("/api/lixeira/pastas")[1]))
+
+    def test_07_restaurar_a_pasta_num_caminho_recriado_pede_para_juntar(self):
+        self.criar("r1", "Rec")
+        g = self.pagina("/api/pasta/lixeira", "POST", {"caminho": "Rec"})[1]["grupo"]
+        self.criar("r2", "Rec")   # o professor recriou a pasta nesse meio-tempo
+        code, r = self.pagina("/api/lixeira/restaurar-pasta", "POST", {"grupo": g})
+        self.assertEqual((code, r.get("existe")), (409, True), r)
+        self.assertNotIn("r1", self.pastas())   # nada mudou sem a confirmação
+        # a pasta vazia recriada (só a galeria sabe dela) também pede confirmação
+        self.criar("r3", "Vaz")
+        g2 = self.pagina("/api/pasta/lixeira", "POST", {"caminho": "Vaz"})[1]["grupo"]
+        self.assertEqual(self.pagina("/api/lixeira/restaurar-pasta", "POST", {"grupo": g2, "existe_na_galeria": True})[0], 409)
+        code, r = self.pagina("/api/lixeira/restaurar-pasta", "POST", {"grupo": g, "juntar": True})
+        self.assertEqual(code, 200, r)
+        p = self.pastas()
+        self.assertEqual((p["r1"], p["r2"]), ("Rec", "Rec"))
+        # um quadro de uma pasta na lixeira também volta sozinho, e o cartão da pasta some quando nada mais resta
+        nome = next(t["nome"] for t in self.pagina("/api/lixeira")[1] if t["id"] == "r3")
+        self.assertEqual(self.pagina("/api/lixeira/restaurar", "POST", {"nome": nome})[0], 200)
+        self.assertEqual(self.pastas()["r3"], "Vaz")
+        self.assertFalse(any(x["grupo"] == g2 for x in self.pagina("/api/lixeira/pastas")[1]))
+        self.assertEqual(self.pagina("/api/lixeira/restaurar-pasta", "POST", {"grupo": "../x"})[0], 400)
+
+    def test_08_agente_usa_o_caminho_e_nao_escapa(self):
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4})[0], 200)
+        code, q = self.agente("quadros", "POST", {"titulo": "Do agente", "pasta": "IA/Aulas"})
+        self.assertEqual(code, 200, q)
+        bid = q["quadro"]
+        self.assertEqual(self.pastas()[bid], "IA/Aulas")
+        for ruim in ("/A", "A/", "A//B", ".", "..", "IA/../x", "../../etc", "1/2/3/4/5/6"):
+            code, r = self.agente(f"quadros/{bid}/pasta", "POST", {"pasta": ruim})
+            self.assertEqual(code, 400, (ruim, r))
+            code, r = self.agente("quadros", "POST", {"titulo": "x", "pasta": ruim})
+            self.assertEqual(code, 400, (ruim, r))
+            code, r = self.agente("quadros?pasta=" + urllib.request.quote(ruim))
+            self.assertEqual(code, 400, (ruim, r))
+        code, r = self.agente(f"quadros/{bid}/pasta", "POST", {"pasta": "IA/Aulas/Semana 1"})
+        self.assertEqual((code, r["pasta"]), (200, "IA/Aulas/Semana 1"))
+        self.assertEqual(self.agente("quadros?pasta=IA/Aulas")[1]["total"], 0)   # só a pasta exata
+        lista = self.agente("quadros?pasta=IA/Aulas&subpastas=1")[1]
+        self.assertEqual([x["quadro"] for x in lista["quadros"]], [bid])
+        self.assertEqual(lista["quadros"][0]["pasta"], "IA/Aulas/Semana 1")
+        code, r = self.agente(f"quadros/{bid}/duplicar", "POST", {"pasta": "A//B"})
+        self.assertEqual(code, 400, r)
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": False})[0], 200)
+
+
+class PastaDoPacoteTests(unittest.TestCase):
+    """Pastas aninhadas: o quadro trazido de um pacote (.zip de "Levar quadros") ou importado não passa caminho com parte
+    vazia, "." ou ".."; o quadro entra sem pasta, nada se perde."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("servidor_pasta_pacote", ROOT / "server.py")
+        cls.s = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.s)
+
+    def test_caminho_do_pacote(self):
+        for ruim in ("../fora", "A//B", "/A", ".", "A/..", "1/2/3/4/5/6"):
+            b = self.s.quadro_do_pacote(json.dumps({"title": "Q", "items": [], "folder": ruim}).encode(), "q")
+            self.assertNotIn("folder", b, ruim)
+        b = self.s.quadro_do_pacote(json.dumps({"title": "Q", "items": [], "folder": "Física/2026"}).encode(), "q")
+        self.assertEqual(b["folder"], "Física/2026")
+
+    def test_regras_do_caminho(self):
+        c, n = self.s.caminho_pasta, self.s.nome_pasta
+        self.assertEqual(c(" Física / 2026 "), "Física/2026")
+        self.assertEqual(c(""), "")
+        for ruim in ("A//B", "/A", "A/", ".", "..", "A/../B", "1/2/3/4/5/6", "x" * 81, None, 5):
+            with self.assertRaises(ValueError, msg=repr(ruim)):
+                c(ruim)
+        self.assertEqual(n("A//B/./../C"), "A/B/C")
+        self.assertEqual(n("Disciplina antiga"), "Disciplina antiga")
+        self.assertEqual(n(None), "")
+        self.assertTrue(self.s.pasta_dentro("A/B", "A") and not self.s.pasta_dentro("AB", "A") and not self.s.pasta_dentro("A", ""))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
