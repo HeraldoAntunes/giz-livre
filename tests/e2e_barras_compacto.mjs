@@ -11,6 +11,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria, pastaDeEvidencia } from './temporario.mjs';
+import { literalJs } from './literal_js.mjs';
 
 const args = process.argv.slice(2), iR = args.indexOf('--raiz');
 const RAIZ = iR >= 0 ? resolve(args[iR + 1]) : join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -46,7 +47,7 @@ try {
     if (r.exceptionDetails) throw new Error('página: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text)); return r.result?.value; };
   const ate = async (e, ms = 15000) => { const fim = Date.now() + ms; while (Date.now() < fim) { if (await avaliar(e).catch(() => false)) return true; await espera(100); } return false; };
   const foto = async (nome, sel) => {
-    const clip = sel ? await avaliar(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: Math.max(0, r.x - 8), y: Math.max(0, r.y - 8), width: r.width + 16, height: r.height + 16, scale: 1 }; })()`) : undefined;
+    const clip = sel ? await avaliar(`(() => { const r = document.querySelector(${literalJs(sel)}).getBoundingClientRect(); return { x: Math.max(0, r.x - 8), y: Math.max(0, r.y - 8), width: r.width + 16, height: r.height + 16, scale: 1 }; })()`) : undefined;
     const r = await cdp('Page.captureScreenshot', { format: 'png', ...(clip ? { clip } : {}) });
     writeFileSync(join(EVID, nome + '.png'), Buffer.from(r.data, 'base64'));
   };

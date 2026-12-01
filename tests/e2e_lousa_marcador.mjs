@@ -11,6 +11,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria } from './temporario.mjs';
+import { literalJs } from './literal_js.mjs';
 
 const args = process.argv.slice(2), iR = args.indexOf('--raiz');
 const RAIZ = iR >= 0 ? resolve(args[iR + 1]) : join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -74,7 +75,7 @@ try {
 
   // importa no PC 2 pelo botão de importar da galeria
   const P2 = await pagina(pc2, 'pc2');
-  await P2.avaliar(`(() => { const dt = new DataTransfer(); dt.items.add(new File([${JSON.stringify(lousa)}], 'Aula.lousa', { type: 'application/json' }));
+  await P2.avaliar(`(() => { const dt = new DataTransfer(); dt.items.add(new File([${literalJs(lousa)}], 'Aula.lousa', { type: 'application/json' }));
     const i = document.getElementById('gImportFile'); i.files = dt.files; i.dispatchEvent(new Event('change')); })()`);
   let q2 = null;
   for (let t = 0; t < 100 && !q2; t++) { q2 = readdirSync(pc2.dados).find(f => f.endsWith('.json') && f !== 'preferencias.json' && JSON.parse(readFileSync(join(pc2.dados, f), 'utf8')).title === 'Aula'); if (!q2) await espera(100); }

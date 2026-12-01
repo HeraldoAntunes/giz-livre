@@ -33,7 +33,7 @@ import { compile as compileFn, plotStrokes, fitFrame, faixaY, axesStrokes, anima
 import { AREAS as FN_AREAS, modelo as fnModelo, valoresPadrao } from './fnmodels.js';
 import * as PG from './pages.js';
 import * as CB from './carimbo.js';
-import { paginasEscolhidas, slideItems, uploadAsset, slidesFromPdf } from './importer.js';
+import { paginasEscolhidas, slideItems, uploadAsset, slidesFromPdf, slidesFromImages, isImagem } from './importer.js';
 import { toggleTimer, timerOpen, toggleClock, clockOpen, closeFloating, formulaImage, validateLatex, previewLatex, recognizeInk, draggable } from './tools.js';
 import { svgDataUrl } from './library.js';
 import { ESPECIAIS } from './especiais.js';   // elementos didáticos coloridos (menu Formas → Especiais)
@@ -390,10 +390,13 @@ async function montarPdfsDoAgente(alvo) {
   diz('Desenhando as páginas do PDF que o agente de IA importou… Pode continuar: se fechar o quadro antes, nada se perde.');
   try {
     for (const p of lista) {
-      const r = await wfetch('/api/pdf-pendente/' + p.pdf);
+      // F4 (26/11/2026): também imagem WEBP, GIF ou BMP (o servidor não converte), que vira uma página
+      const img = ['webp', 'gif', 'bmp'].includes(p.imagem) ? p.imagem : null, arquivo = p.pdf + (img ? '.' + img : '');
+      const r = await wfetch('/api/pdf-pendente/' + arquivo);
       if (!r.ok) throw new Error(r.status === 404 ? 'o arquivo do PDF não está mais no computador' : 'não consegui ler o PDF');
-      const file = new File([await r.blob()], p.nome || 'agente.pdf', { type: 'application/pdf' });
-      const { size, srcs, sizes } = await slidesFromPdf(file, m => { if (S === alvo) diz(m + ' (PDF do agente de IA)'); }, Array.isArray(p.paginas) ? p.paginas : null);
+      const file = new File([await r.blob()], p.nome || (img ? 'agente.' + img : 'agente.pdf'), { type: img ? 'image/' + img : 'application/pdf' });
+      const { size, srcs, sizes } = img ? await slidesFromImages([file], m => { if (S === alvo) diz(m + ' (imagem do agente de IA)'); })
+        : await slidesFromPdf(file, m => { if (S === alvo) diz(m + ' (PDF do agente de IA)'); }, Array.isArray(p.paginas) ? p.paginas : null);
       if (S !== alvo) return;   // fechou o quadro: o pendente fica e volta na próxima abertura
       if (!srcs.length) throw new Error('nenhuma das páginas pedidas existe no PDF');
       const resto = S.items.filter(i => i.id !== p.id);
@@ -412,12 +415,105 @@ async function montarPdfsDoAgente(alvo) {
       updatePageBar();
       if (sozinho) goToPage(0);
       // o PDF guardado sai depois que o quadro sem o pendente chegou ao disco (o servidor confere que ninguém o espera)
-      flush().then(ok => ok && wfetch('/api/pdf-pendente/' + p.pdf, { method: 'DELETE' })).catch(() => {});
-      toast(`${srcs.length} página(s) do PDF do agente de IA no quadro`, 'comum');
+      flush().then(ok => ok && wfetch('/api/pdf-pendente/' + arquivo, { method: 'DELETE' })).catch(() => {});
+      toast(img ? 'A imagem do agente de IA virou página do quadro' : `${srcs.length} página(s) do PDF do agente de IA no quadro`, 'comum');
     }
   } catch (e) {
     if (S === alvo) toast('Não foi possível desenhar o PDF do agente de IA: ' + e.message, 'grave');
   } finally { aviso.remove(); }
+}
+
+// ================= F6, parte 6 (30/11/2026): o agente de IA no quadro aberto (nível 4) =================
+// A mudança chega pronta do servidor (itens novos, mudados e tirados; páginas, título, fundo) e entra numa entrada só
+// do Desfazer, nunca no meio de um traço, arrasto ou texto do professor. Na apresentação, recusa (decisão D4 do
+// professor); com o ajuste "perguntar na apresentação" ligado, pergunta na tela e a pergunta some em 15 s. O selo "IA
+// conectada" aparece enquanto o agente trabalha e tem Pausar.
+let iaPausada = false, iaVistaEm = 0, iaSeloTimer = 0;
+function resumoDaMudanca(m) {
+  const n = k => (m?.[k] || []).length, partes = [];
+  if (n('novos')) partes.push(`acrescentou ${n('novos') === 1 ? '1 item' : n('novos') + ' itens'}`);
+  if (n('mudados')) partes.push(`mudou ${n('mudados') === 1 ? '1 item' : n('mudados') + ' itens'}`);
+  if (n('tirados')) partes.push(`tirou ${n('tirados') === 1 ? '1 item' : n('tirados') + ' itens'}`);
+  const antes = S?.board.layout?.count, depois = m?.layout?.count;
+  if (typeof depois === 'number' && typeof antes === 'number' && depois !== antes) partes.push(depois > antes ? `pôs ${depois - antes} página(s)` : `tirou ${antes - depois} página(s)`);
+  if (typeof m?.title === 'string') partes.push('mudou o título');
+  if (m?.marcadores?.depois?.length || m?.marcadores?.antes?.length) partes.push('levou os marcadores junto');
+  return 'A IA ' + (partes.join(', ') || 'mexeu no quadro');
+}
+function syncSeloIA() {
+  let el = $('iaSelo');
+  const ativo = iaPausada || Date.now() - iaVistaEm < 120000;
+  if (!ativo || !S || present) { el?.remove(); return; }
+  if (!el) {
+    el = Object.assign(document.createElement('div'), { id: 'iaSelo', className: 'ia-selo' });
+    el.setAttribute('role', 'status');
+    $('board').appendChild(el);
+  }
+  el.innerHTML = `<span class="ia-ponto${iaPausada ? ' pausada' : ''}"></span><span>${iaPausada ? 'IA pausada' : 'IA conectada'}</span>
+    <button class="btn" data-a="pausa">${iaPausada ? 'Retomar' : 'Pausar'}</button>`;
+  el.querySelector('[data-a="pausa"]').onclick = () => { iaPausada = !iaPausada; iaVistaEm = Date.now(); syncSeloIA();
+    toast(iaPausada ? 'Agente de IA pausado: ele não mexe neste quadro até você retomar' : 'Agente de IA retomado', 'comum'); };
+  clearTimeout(iaSeloTimer);
+  if (!iaPausada) iaSeloTimer = setTimeout(syncSeloIA, 120000 - (Date.now() - iaVistaEm) + 50);
+}
+// pergunta na tela durante a apresentação (só com o ajuste ligado); some sozinha em 15 s, como recusa
+function perguntarIA(texto) {
+  return new Promise(res => {
+    const el = Object.assign(document.createElement('div'), { className: 'ia-pergunta' });
+    el.setAttribute('role', 'alertdialog');
+    el.innerHTML = `<span>${esc(texto)}. Permitir?</span><button class="btn primary" data-a="sim">Permitir</button><button class="btn" data-a="nao">Agora não</button>`;
+    $('board').appendChild(el);
+    const fim = v => { clearTimeout(t); el.remove(); res(v); }, t = setTimeout(() => fim(false), 15000);
+    el.querySelector('[data-a="sim"]').onclick = () => fim(true);
+    el.querySelector('[data-a="nao"]').onclick = () => fim(false);
+  });
+}
+export async function aplicarMudancaDaIA(cmd, perguntarNaApresentacao = false) {
+  const alvo = S;
+  if (!alvo || alvo.id !== cmd?.quadro) return { erro: 'o quadro não está mais aberto na tela' };
+  if (iaPausada) return { erro: 'o professor pausou o agente de IA no Giz Livre; tente mais tarde' };
+  iaVistaEm = Date.now(); syncSeloIA();
+  const m = cmd.mudanca || {};
+  if (present) {
+    if (!perguntarNaApresentacao) return { erro: 'o professor está apresentando; tente de novo depois da apresentação' };
+    if (!await perguntarIA(resumoDaMudanca(m))) return { erro: 'o professor não permitiu durante a apresentação' };
+  }
+  // espera o gesto do professor acabar (no máximo 10 s): a mudança nunca entra no meio de um traço
+  const ate = Date.now() + 10000;
+  while ((action || editing) && Date.now() < ate && S === alvo) await new Promise(r => setTimeout(r, 100));
+  if (S !== alvo) return { erro: 'o quadro foi fechado' };
+  if (action || editing) return { erro: 'o professor está desenhando ou escrevendo agora; tente de novo em alguns segundos' };
+  const tirar = new Set(Array.isArray(m.tirados) ? m.tirados : []);
+  const mudar = new Map((Array.isArray(m.mudados) ? m.mudados : []).filter(i => i && typeof i.id === 'string' && (R.itemValido(i) || i.type === 'pendente')).map(i => [i.id, i]));
+  const novos = (Array.isArray(m.novos) ? m.novos : []).filter(i => i && typeof i.id === 'string' && (R.itemValido(i) || i.type === 'pendente'));
+  const items = [...S.items.filter(i => !tirar.has(i.id)).map(i => mudar.get(i.id) || i), ...novos];
+  const L = m.layout && typeof m.layout === 'object' && m.layout.mode === 'pages' && Number.isFinite(m.layout.count) ? m.layout : undefined;
+  const resumo = resumoDaMudanca(m);
+  const rasc = noRascunho; noRascunho = false;   // o que a IA põe não vai para o rascunho do professor
+  try { commit(items, L); } finally { noRascunho = rasc; }
+  // marcadores que seguem as páginas (apagar, duplicar ou mover página): o mesmo caminho do professor
+  // (marcadoresSeguem), com gravação própria e na mesma entrada do Desfazer; o "antes" é o que esta janela tem
+  if (m.marcadores && (Array.isArray(m.marcadores.antes) || Array.isArray(m.marcadores.depois))) {
+    const ids = new Set((m.marcadores.antes || []).map(x => x?.id));
+    if ([...ids].some(id => !marcadoresDoQuadro().some(x => x.id === id))) {   // um marcador que esta janela não conhecia
+      try { const r = await listarMarcadores(); marcadoresRecebidos(r.marcadores.filter(x => x.quadro === S.id).map(({ quadro: _q, titulo: _t, pasta: _p, ...x }) => x)); } catch {}
+    }
+    const aqui = marcadoresDoQuadro().filter(x => ids.has(x.id));
+    const depois = (m.marcadores.depois || []).filter(x => x && typeof x.id === 'string' && Number.isFinite(x.cx) && Number.isFinite(x.cy));
+    const mk = { antes: aqui, depois };
+    const topo = undoStack[undoStack.length - 1];
+    if (topo) topo.mk = mk;
+    trocarMarcadores(mk.antes, mk.depois);
+  }
+  if (typeof m.title === 'string' && m.title.trim()) { S.board.title = m.title.trim().slice(0, 200); $('bTitle').value = S.board.title; }
+  if (m.background && typeof m.background === 'object' && typeof m.background.color === 'string') S.board.background = { ...S.board.background, ...m.background };
+  if (L) { refreshPanel?.(); updatePageBar(); }
+  requestRender();
+  toast(resumo + '. Ctrl+Z desfaz', 'botao', { label: 'Desfazer', fn: undo });
+  await hidratarAoAbrir(alvo);   // fórmulas, gráficos e formas chegam como pendentes, como ao abrir um quadro
+  if (S !== alvo) return { ok: true };
+  const gravou = await flush();
+  return gravou ? { ok: true, revisao: S.board._rev } : { ok: true };
 }
 
 async function hidratarAoAbrir(alvo) {
@@ -681,6 +777,7 @@ function drawOverlay() {
     octx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y); octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
     octx.restore();
   }
+  desenharCadeados();
   drawSelection();
   if (hover?.pen && ov.className === 'c-none' && (!action || action.type === 'draw' && cfg.tablet.cursorDraw !== false)) {
     // ponteiro da caneta pairando (a mesa digitalizadora não mostra cursor próprio; em mesa sem tela o professor olha o monitor)
@@ -703,6 +800,50 @@ function drawOverlay() {
   }
 }
 
+// F5 (26/11/2026): cadeado. Item com `travado` não se move, não muda de tamanho nem gira, e não sai pela borracha,
+// pelo laço, pelo Delete nem pelo recortar; continua dando para escrever por cima e para selecioná-lo com um toque
+// (para destravar). É outro campo que o `locked` das páginas importadas, que nem se seleciona
+const travado = it => !!it?.travado;
+const selTravada = () => [...sel].some(id => travado(byId(id)));
+let avisoTravado = { msg: '', em: 0 };
+function avisarTravado(n = 0) {
+  const msg = n ? `${n === 1 ? '1 item travado ficou' : n + ' itens travados ficaram'}: toque no cadeado da barra para destravar` :
+    'Item travado: toque no cadeado da barra da seleção para destravar';
+  if (msg === avisoTravado.msg && performance.now() - avisoTravado.em < 2500) return;   // a mesma, repetida em seguida
+  avisoTravado = { msg, em: performance.now() };
+  toast(msg, 'comum');
+}
+// apagar ou recortar a seleção: os travados ficam
+function tirarSelecao() {
+  const ficam = [...sel].filter(id => travado(byId(id)));
+  commit(S.items.filter(i => !sel.has(i.id) || travado(i)));
+  sel = new Set(ficam);
+  if (ficam.length) avisarTravado(ficam.length);
+}
+function alternarCadeado() {
+  const ids = new Set(sel), travar = ![...ids].every(id => travado(byId(id)));
+  commit(S.items.map(i => !ids.has(i.id) ? i : travar ? { ...i, travado: true } : (({ travado: _, ...r }) => r)(i)));
+  toast(travar ? (ids.size === 1 ? 'Travado no lugar: não move, não muda de tamanho e não é apagado por acidente' : `${ids.size} itens travados no lugar`)
+    : (ids.size === 1 ? 'Destravado' : `${ids.size} itens destravados`), 'comum');
+}
+// o cadeado pequeno no canto de cada item travado (fora da apresentação)
+function desenharCadeados() {
+  if (present) return;
+  const z = S.view.zoom;
+  octx.save();
+  for (const it of S.items) {
+    if (!it.travado || oculto(it)) continue;
+    const b = R.bbox(it), a = toScreen(b.x + b.w, b.y);
+    if (a.x < -20 || a.y < -20 || a.x > W + 20 || a.y > H + 20 || b.w * z < 4) continue;
+    const x = a.x - 6, y = a.y + 2;
+    octx.fillStyle = 'rgba(255,255,255,.92)'; octx.strokeStyle = 'rgba(66,66,66,.85)'; octx.lineWidth = 1.2;
+    octx.beginPath(); octx.arc(x, y + 6, 9, 0, Math.PI * 2); octx.fill();
+    octx.beginPath(); octx.rect(x - 4, y + 4.5, 8, 6); octx.stroke();
+    octx.beginPath(); octx.arc(x, y + 4.5, 2.8, Math.PI, 0); octx.stroke();
+  }
+  octx.restore();
+}
+
 // caixa da seleção em coordenadas de tela
 function selBox() {
   if (!sel.size) return null;
@@ -721,10 +862,13 @@ function drawSelection() {
   octx.save();
   octx.strokeStyle = 'rgba(255,255,255,.9)'; octx.lineWidth = 3.5;
   octx.strokeRect(b.x, b.y, b.w, b.h);
-  octx.strokeStyle = '#0f6cbd'; octx.lineWidth = 1.5; octx.setLineDash([6, 4]);
+  const travada = selTravada();
+  octx.strokeStyle = travada ? '#6e6e6e' : '#0f6cbd'; octx.lineWidth = 1.5; octx.setLineDash([6, 4]);
   octx.strokeRect(b.x, b.y, b.w, b.h);
   octx.setLineDash([]);
   octx.fillStyle = '#fff';
+  if (travada) { octx.restore(); }   // F5: travado não tem alça de tamanho nem de girar
+  else {
   octx.beginPath(); octx.arc(b.x + b.w, b.y + b.h, 11, 0, Math.PI * 2); octx.fill(); octx.stroke();
   // alça de girar
   octx.beginPath(); octx.moveTo(b.x + b.w / 2, b.y); octx.lineTo(b.x + b.w / 2, b.y - 22); octx.stroke();
@@ -733,7 +877,11 @@ function drawSelection() {
   octx.fillText('⟳', b.x + b.w / 2, b.y - 30);
   if (action?.type === 'rotate') octx.fillText(`${Math.round(action.ang * 180 / Math.PI)}°`, b.x + b.w / 2, b.y - 52);
   octx.restore();
+  }
   if (action?.type === 'transform') { bar.hidden = true; return; }
+  { const t = bar.querySelector('[data-sel="travar"]'), todos = [...sel].every(id => travado(byId(id)));
+    t.classList.toggle('on', todos); t.setAttribute('aria-pressed', todos ? 'true' : 'false');
+    t.title = todos ? 'Destravar: volta a mover, mudar de tamanho e apagar' : 'Cadeado: travar no lugar (não move, não muda de tamanho e não é apagado por acidente; dá para escrever por cima)'; }
   const single = sel.size === 1 ? byId([...sel][0]) : null;
   bar.querySelector('[data-sel="edit"]').hidden = !(single && (single.type === 'text' || single.type === 'note'));
   bar.querySelector('[data-sel="numero"]').hidden = ![...sel].some(id => CB.ehCarimbo(byId(id)));
@@ -1525,12 +1673,12 @@ async function clearBoard() {
   const pages = PG.isPages(S.board) && S.board.layout.count > 1;
   if (!S.items.length && !pages) return toast('O quadro já está limpo');
   // as notas do professor (P64 i) ficam como o PDF/slides: só "Tudo" as apaga
-  const locked = S.items.filter(i => i.locked || NT.ehNota(i));
+  const locked = S.items.filter(i => i.locked || i.travado || NT.ehNota(i));
   let modo = 'escrita';
   if (locked.length || pages) {
     const ops = [];
     const pg = pages ? curPage() : -1;
-    const daPagina = pages ? S.items.filter(i => !i.locked && !NT.ehNota(i) && PG.pageOf(S.board.layout, i) === pg) : [];
+    const daPagina = pages ? S.items.filter(i => !i.locked && !i.travado && !NT.ehNota(i) && PG.pageOf(S.board.layout, i) === pg) : [];
     if (daPagina.length) ops.push(['pagina', `Só o que foi escrito na página ${pg + 1} (a que está na tela)`]);
     if (locked.length < S.items.length) ops.push(['escrita', locked.length ? 'Só o que foi escrito (o PDF/slides ficam)' : 'Só o que foi escrito (as páginas ficam)']);
     ops.push(['tudo', 'Tudo, inclusive PDF/slides e páginas extras', true]);
@@ -1540,7 +1688,7 @@ async function clearBoard() {
   clearSel();
   if (modo === 'pagina') {
     const pg = curPage(), L = S.board.layout;
-    commit(S.items.filter(i => i.locked || NT.ehNota(i) || PG.pageOf(L, i) !== pg));
+    commit(S.items.filter(i => i.locked || i.travado || NT.ehNota(i) || PG.pageOf(L, i) !== pg));
     return toast(`Página ${pg + 1} limpa. Ctrl+Z desfaz.`);
   }
   if (modo === 'tudo' && PG.isPages(S.board)) {
@@ -2013,9 +2161,13 @@ function onDown(e) {
     return;
   }
 
-  // seleção existente: alça ou mover
+  // seleção existente: alça ou mover (F5: a travada não; tocar dentro dela avisa)
   const sb = selBox();
-  if (sb) {
+  if (sb && selTravada()) {
+    const dentro = e.clientX >= sb.x && e.clientX <= sb.x + sb.w && e.clientY >= sb.y && e.clientY <= sb.y + sb.h;
+    if (dentro && (tool === 'select' || tool === 'lasso')) { avisarTravado(); return; }
+    if (tool !== 'select' && tool !== 'lasso') clearSel();
+  } else if (sb) {
     const hx = sb.x + sb.w, hy = sb.y + sb.h;
     if (Math.hypot(e.clientX - (sb.x + sb.w / 2), e.clientY - (sb.y - 30)) < 14) {
       const b = R.unionBox(S.items.filter(i => sel.has(i.id))), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
@@ -2285,7 +2437,7 @@ function hoverCursor(e) {
   if (spaceDown) return;
   if (zoomLens?.modo === 'escolher') return setCursor('none');
   const sb = selBox();
-  if (sb) {
+  if (sb && !selTravada()) {
     if (Math.hypot(e.clientX - sb.x - sb.w, e.clientY - sb.y - sb.h) < 22) return setCursor('resize');
     if ((tool === 'select' || tool === 'lasso') && e.clientX >= sb.x && e.clientX <= sb.x + sb.w && e.clientY >= sb.y && e.clientY <= sb.y + sb.h) return setCursor('move');
   }
@@ -2363,7 +2515,7 @@ function onUp(e) {
         let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
         for (let i = 0; i < p.length; i += 2) { x0 = Math.min(x0, p[i]); x1 = Math.max(x1, p[i]); y0 = Math.min(y0, p[i + 1]); y1 = Math.max(y1, p[i + 1]); }
         const pb = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-        for (const it of S.items) if (!it.locked && !oculto(it) && R.boxesTouch(R.bbox(it), pb) && R.inLasso(it, p)) sel.add(it.id);
+        for (const it of S.items) if (!it.locked && !it.travado && !oculto(it) && R.boxesTouch(R.bbox(it), pb) && R.inLasso(it, p)) sel.add(it.id);
         sel = withGroups(sel);
       }
       requestRender(false);
@@ -2374,7 +2526,7 @@ function onUp(e) {
       if (box.w * S.view.zoom > 4 || box.h * S.view.zoom > 4)
         for (const it of S.items) {
           const b = R.bbox(it);
-          if (!it.locked && !oculto(it) && b.x >= box.x && b.y >= box.y && b.x + b.w <= box.x + box.w && b.y + b.h <= box.y + box.h) sel.add(it.id);
+          if (!it.locked && !it.travado && !oculto(it) && b.x >= box.x && b.y >= box.y && b.x + b.w <= box.x + box.w && b.y + b.h <= box.y + box.h) sel.add(it.id);
         }
       sel = withGroups(sel);
       requestRender(false);
@@ -2523,7 +2675,7 @@ function eraseAt(x, y) {
     // corta só os pontos dentro do círculo da borracha; o resto vira pedaços
     action.parts = action.parts || new Map();
     for (const it of S.items) {
-      if (it.type !== 'stroke' || action.erased.has(it.id) || oculto(it)) continue;
+      if (it.type !== 'stroke' || action.erased.has(it.id) || oculto(it) || it.travado) continue;
       if (action.parts.has(it.id)) {
         const b = R.bbox(it);
         if (x < b.x - tol || x > b.x + b.w + tol || y < b.y - tol || y > b.y + b.h + tol) continue;
@@ -2541,11 +2693,11 @@ function eraseAt(x, y) {
       }
       if (changed) { action.parts.set(it.id, out); requestDirty(R.bbox(it)); } // o afinamento das pontas muda o pedaço inteiro
     }
-    for (const it of S.items) if ((it.type === 'shape' && R.hitItem(it, x, y, tol, true) || hitLib(it, x, y, tol)) && !action.erased.has(it.id) && !oculto(it)) { action.erased.add(it.id); requestDirty(R.bbox(it)); }
+    for (const it of S.items) if ((it.type === 'shape' && R.hitItem(it, x, y, tol, true) || hitLib(it, x, y, tol)) && !action.erased.has(it.id) && !oculto(it) && !it.travado) { action.erased.add(it.id); requestDirty(R.bbox(it)); }
     return;
   }
   for (const it of S.items) {
-    if (action.erased.has(it.id) || oculto(it)) continue;
+    if (action.erased.has(it.id) || oculto(it) || it.travado) continue;
     if ((it.type === 'stroke' || it.type === 'shape') && R.hitItem(it, x, y, tol, true) || hitLib(it, x, y, tol)) { action.erased.add(it.id); requestDirty(R.bbox(it)); }
   }
 }
@@ -2569,7 +2721,8 @@ function clearSel() { if (sel.size) { sel = new Set(); requestRender(false); } }
 
 function selAction(k, btn) {
   const ids = sel;
-  if (k === 'delete') { commit(S.items.filter(i => !ids.has(i.id))); sel = new Set(); }
+  if (k === 'delete') tirarSelecao();
+  else if (k === 'travar') alternarCadeado();
   else if (k === 'esconder') {
     const n = ids.size; commit(esconder(S.items, ids)); sel = new Set();
     toast(`${n === 1 ? 'Escondido' : n + ' itens escondidos'} até a aula: o botão Revelar mostra um de cada vez (R na apresentação)`);
@@ -2646,7 +2799,7 @@ function freshIds(it) {
 }
 function pasteItems(items, offset = 24) {
   const d = offset / S.view.zoom;
-  const fresh = regroup(items.map(i => freshIds(R.transformItem(i, d, d))));
+  const fresh = regroup(items.map(i => freshIds(R.transformItem(i, d, d)))).map(i => i.travado ? (({ travado: _, ...r }) => r)(i) : i);
   commit([...S.items, ...fresh]);
   sel = new Set(fresh.map(i => i.id));
   if (tool !== 'lasso') setTool('select');
@@ -2833,7 +2986,7 @@ function onKey(e) {
   if (ctrl && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
   else if (ctrl && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); }
   else if (ctrl && k === 'c') { if (sel.size) { copySel(); navigator.clipboard?.writeText?.('').catch(() => {}); } }
-  else if (ctrl && k === 'x') { if (sel.size) { copySel(); commit(S.items.filter(i => !sel.has(i.id))); sel = new Set(); } }
+  else if (ctrl && k === 'x') { if (sel.size) { copySel(); tirarSelecao(); } }
   else if (ctrl && k === 'd') { e.preventDefault(); duplicateSel(); }
   else if (ctrl && k === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSel(); else groupSel(); }
   else if (ctrl && k === 'a') { e.preventDefault(); sel = new Set(S.items.filter(i => !i.locked && !oculto(i)).map(i => i.id)); setTool('select'); }
@@ -2844,9 +2997,9 @@ function onKey(e) {
   else if (ctrl && k === 's') { e.preventDefault(); doSave(); }
   else if (ctrl) return;
   else if (e.key === 'Delete' || e.key === 'Backspace') {
-    if (sel.size) { commit(S.items.filter(i => !sel.has(i.id))); sel = new Set(); }
+    if (sel.size) tirarSelecao();
     else if (e.key === 'Backspace') {   // sem seleção: apaga o último item desenhado (o mais recente que dá para mexer)
-      const ult = S.items.findLast(i => !i.locked && !oculto(i));
+      const ult = S.items.findLast(i => !i.locked && !i.travado && !oculto(i));
       if (ult) { commit(S.items.filter(i => i !== ult)); avisoAcao('Último item apagado', { label: 'Desfazer', fn: undo }); }
     }
     else clearBoard();   // Del sem seleção: "Limpar o quadro", sempre com a pergunta antes
@@ -2914,7 +3067,7 @@ function openMenu(anchor) {
   showPop(anchor, `<div class="menu">
       <button data-a="bg">${ICON.paper} Folha e fundo</button>
       ${PG.isPages(S.board) ? `<button data-a="pages">${ICON.gallery} Páginas…</button>` : `<button data-a="toA4">${ICON.slides} Transformar em caderno A4</button>`}
-      <button data-a="slides">${ICON.slides} Inserir PDF ou apresentação…</button>
+      <button data-a="slides">${ICON.slides} Inserir PDF, apresentação ou imagens…</button>
       <button data-a="present">${ICON.present} Apresentar (tela cheia)</button>
       <hr>
       <button data-a="pdf">${ICON.pdf} Exportar PDF</button>
@@ -3433,11 +3586,13 @@ async function convertToA4() {
   });
 }
 
-async function importSlidesIntoBoard(file) {
+async function importSlidesIntoBoard(file, imagens = null) {
   try {
-    toast('Importando ' + file.name + '…', 'andamento');
+    toast('Importando ' + (imagens ? (imagens.length === 1 ? imagens[0].name : imagens.length + ' imagens') : file.name) + '…', 'andamento');
     const alvo = S;
-    const esc = await paginasEscolhidas(file, (m, a) => toast(m, 'andamento', a));
+    // F4 (26/11/2026): imagens entram como páginas novas, uma por imagem, sem a grade de escolher páginas
+    const esc = imagens ? await slidesFromImages(imagens, (m, a) => toast(m, 'andamento', a))
+      : await paginasEscolhidas(file, (m, a) => toast(m, 'andamento', a));
     if (!esc) return toast('Importação cancelada.', 'comum');
     if (S !== alvo) return toast('Importação cancelada: o quadro foi fechado durante a conversão.', 'comum');
     toast('Inserindo…', 'comum');
@@ -3676,7 +3831,7 @@ function pageMenu(anchor) {
       <button data-a="del" class="danger">${ICON.trash} Excluir a página ${n}</button>
       <hr>
       <button data-a="all">${ICON.gallery} Ver todas as páginas</button>
-      <button data-a="slides">${ICON.slides} Inserir PDF ou apresentação aqui</button>
+      <button data-a="slides">${ICON.slides} Inserir PDF, apresentação ou imagens aqui</button>
       ${imagemDaPagina(i) ? `<button data-a="trocarImg" title="Troca só a imagem importada desta página (por outra imagem, PDF ou apresentação); o que foi escrito no Giz Livre continua por cima">${ICON.slides} Trocar a imagem da página ${n}</button>` : ''}
       <button data-a="present">${ICON.present} Apresentar</button>
     </div>`, p => {
@@ -3753,19 +3908,34 @@ function toggleZoomLens() {
   syncPresentBar(); requestRender(false);
 }
 // a animação para se outra começar, se a página mudar (goToPage) ou se o professor mexer na vista no meio dela
+// T3 (25/11/2026): o voo só andava a cada quadro de animação (requestAnimationFrame), e a página não recebe quadros
+// enquanto está escondida (janela minimizada, coberta ou noutra área de trabalho, ou o navegador sem tempo para
+// desenhar): o voo ficava parado no meio, num slide qualquer, até a página voltar. Agora, passado o tempo do voo, um
+// relógio comum termina o voo no destino, se nada o interrompeu; os quadros que chegarem depois não fazem mais nada
 let animVista = 0;
 function animarVista(alvo, ms = 280) {
   const id = ++animVista, de = { ...S.view }, t0 = performance.now(), quadro = S;
-  let ultimo = de;
+  let ultimo = de, acabou = false;
+  const interrompida = () => acabou || id !== animVista || S !== quadro
+    || S.view.x !== ultimo.x || S.view.y !== ultimo.y || S.view.zoom !== ultimo.zoom;
   const passo = t => {
-    if (id !== animVista || S !== quadro) return;
-    if (S.view.x !== ultimo.x || S.view.y !== ultimo.y || S.view.zoom !== ultimo.zoom) return;
-    const u = Math.min(1, (t - t0) / ms), k = 1 - (1 - u) ** 3;
-    S.view = ultimo = { zoom: de.zoom + (alvo.zoom - de.zoom) * k, x: de.x + (alvo.x - de.x) * k, y: de.y + (alvo.y - de.y) * k };
+    if (interrompida()) return;
+    const u = Math.max(0, Math.min(1, (t - t0) / ms)), k = 1 - (1 - u) ** 3;
+    // `ultimo` é uma cópia, não a própria vista: o arrasto da lousa muda S.view.x e .y no lugar, e com o mesmo objeto
+    // nos dois a conferência acima nunca via a mexida (o voo seguia por cima do professor; achado no teste do T3, 30/11)
+    S.view = { zoom: de.zoom + (alvo.zoom - de.zoom) * k, x: de.x + (alvo.x - de.x) * k, y: de.y + (alvo.y - de.y) * k };
+    ultimo = { ...S.view };
     viewChanged();
-    if (u < 1) requestAnimationFrame(passo);
+    if (u < 1) requestAnimationFrame(passo); else acabou = true;
   };
   requestAnimationFrame(passo);
+  setTimeout(() => {
+    if (interrompida()) return;
+    acabou = true;
+    S.view = { zoom: alvo.zoom, x: alvo.x, y: alvo.y };
+    ultimo = { ...S.view };
+    viewChanged();
+  }, ms + 150);
 }
 function ampliarAqui() {
   const r = lensRect(), f = W / r.w;   // a área escolhida passa a ocupar a tela inteira
@@ -3884,12 +4054,14 @@ function irParada(passo) {
   animarVista(vistaDaCaixa(R.bbox(it), W, H));
   syncParadas();
 }
+// D14 (26/11/2026): "Parada 5 de 11" confundia ("por que marca sozinho?"). O nome agora diz o que é, "Imagem 5 de 11", e o
+// botão só aparece com 2 imagens ou mais (com uma só, não há para onde ir)
 function syncParadas() {
   const box = $('zParadas');
   if (!box) return;
   const n = S ? paradas(S.items).length : 0;
-  box.hidden = !n;
-  if (n) $('zParLbl').textContent = paradaAtual >= 0 && paradaAtual < n ? `Parada ${paradaAtual + 1} de ${n}` : `Parada (${n})`;
+  box.hidden = n < 2;
+  if (n >= 2) $('zParLbl').textContent = paradaAtual >= 0 && paradaAtual < n ? `Imagem ${paradaAtual + 1} de ${n}` : `${n} imagens`;
 }
 
 // ================= marcadores (P65): fitinhas de livro na borda, cartão de marcar e voo até o ponto =================
@@ -3995,7 +4167,9 @@ export function irParaMarcador(id) {
   const m = marcadoresDoQuadro().find(x => x.id === id);
   if (!m) return toast('Este marcador não está mais neste quadro');
   const caixa = R.unionBox([...S.items, { type: 'shape', kind: 'rect', x1: m.cx - m.w / 2, y1: m.cy, x2: m.cx + m.w / 2, y2: m.cy, width: 0 }]);
-  if (caixa) { S.view = vistaDaCaixa(caixa, W, H, 0.06); viewChanged(); }
+  // animVista++: o enquadramento de 250 ms depois de abrir (fim da apresentação) não troca o quadro inteiro pela
+  // página do meio antes de o voo começar (T3: com o PC lento, o voo saía do slide 98 em vez do quadro inteiro)
+  if (caixa) { animVista++; S.view = vistaDaCaixa(caixa, W, H, 0.06); viewChanged(); }
   setTimeout(() => voarAoMarcador(id), 120);
 }
 function marcadoresRecebidos(lista) {
@@ -4338,7 +4512,15 @@ function initPagesUI() {
   $('ppAdd').onclick = () => addBlankAfter();
   $('ppDel').onclick = () => deletePages([...panelSel]);
   $('bPresent').onclick = () => setPresent(true);
-  $('slideFile').addEventListener('change', async e => { const f = e.target.files[0]; e.target.value = ''; if (f) await importSlidesIntoBoard(f); });
+  $('slideFile').addEventListener('change', async e => {
+    const fs = [...e.target.files]; e.target.value = '';
+    if (!fs.length) return;
+    // F4: imagens (uma ou várias) viram páginas novas; PDF e apresentação, um arquivo por vez, como antes
+    const imagens = fs.filter(isImagem);
+    if (imagens.length === fs.length) await importSlidesIntoBoard(null, imagens);
+    else if (imagens.length) toast('Escolha só imagens, ou um PDF ou apresentação de cada vez.', 'grave');
+    else await importSlidesIntoBoard(fs[0]);
+  });
   $('ppPrev').onclick = () => goToPage(curPage() - 1, true);
   $('ppNext').onclick = () => goToPage(curPage() + 1, true);
   $('ppBlank').onclick = () => addBlankAfter();
@@ -4528,27 +4710,33 @@ async function inserirImagemPronta(im) {
 }
 
 // ================= F1: números (carimbos 1, 2, 3...) =================
-// A contagem é por página e segue o maior número já posto nela; "Recomeçar" faz o próximo ser 1 (ou A) na página
-// atual, e a sequência continua dali. O estilo usado por último fica em cfg.carimbo.
-let carimboSeguinte = null;   // { quadro, pagina, letras, n }
+// A contagem é por página: o próximo é o maior número da sequência ainda presente na página mais 1, calculado na hora a
+// partir do quadro. D13 (26/11/2026): antes ele ficava guardado (n + 1 a cada carimbo) e não voltava com o Ctrl+Z; agora
+// desfazer, apagar e refazer mudam o próximo junto. "Recomeçar" faz o próximo ser 1 (ou A) na página atual: os carimbos
+// que já estavam nela ficam fora da conta, e a sequência nova conta só os postos depois. O estilo fica em cfg.carimbo.
+let carimboRecomeco = null;   // { quadro, pagina, letras, antigos: ids dos carimbos que já estavam na página }
 const estiloCarimbo = () => ({ ...CB.PADRAO, ...(cfg.carimbo || {}) });
 const corDoCarimbo = () => estiloCarimbo().cor || cfg.tools[cfg.lastPen || 'pen0']?.color || '#c50f1f';
 function paginaDoPonto(y) { return PG.isPages(S.board) ? PG.pageIndexAt(S.board.layout, y) : null; }
+function recomecoDe(pag, letras) {
+  const r = carimboRecomeco;
+  return r && r.quadro === S.id && r.pagina === pag && r.letras === !!letras ? r : null;
+}
 function proximoCarimbo(pag, letras) {
-  const L = S.board.layout;
-  if (carimboSeguinte && carimboSeguinte.quadro === S.id && carimboSeguinte.pagina === pag && carimboSeguinte.letras === !!letras) return carimboSeguinte.n;
-  return CB.proximo(S.items, letras, it => pag === null || PG.pageOf(L, it) === pag);
+  const L = S.board.layout, r = recomecoDe(pag, letras);
+  return CB.proximo(S.items, letras, it => (pag === null || PG.pageOf(L, it) === pag) && !r?.antigos.has(it.id));
 }
 function carimbar(P) {
   const st = estiloCarimbo(), pag = paginaDoPonto(P.y), n = proximoCarimbo(pag, st.letras);
   const it = CB.itemCarimbo({ ...st, n, cor: corDoCarimbo() }, P.x, P.y, newId());
   commit([...S.items, it]);
-  carimboSeguinte = { quadro: S.id, pagina: pag, letras: !!st.letras, n: n + 1 };
   requestRender();
 }
 function recomecarCarimbos() {
-  const pag = paginaDoPonto(toWorld(W / 2, H / 2).y), st = estiloCarimbo();
-  carimboSeguinte = { quadro: S.id, pagina: pag, letras: !!st.letras, n: 1 };
+  const pag = paginaDoPonto(toWorld(W / 2, H / 2).y), st = estiloCarimbo(), L = S.board.layout;
+  const antigos = new Set(S.items.filter(it => CB.ehCarimbo(it) && !!it.carimbo.letras === !!st.letras
+    && (pag === null || PG.pageOf(L, it) === pag)).map(it => it.id));
+  carimboRecomeco = { quadro: S.id, pagina: pag, letras: !!st.letras, antigos };
   toast(`O próximo número${pag !== null ? ` da página ${pag + 1}` : ''} é ${CB.rotulo(1, st.letras)}`, 'comum');
 }
 // estilo dos números: o da ferramenta (próximos carimbos) ou, com aSelecao, também o dos carimbos selecionados

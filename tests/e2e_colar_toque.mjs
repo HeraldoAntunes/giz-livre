@@ -11,6 +11,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria } from './temporario.mjs';
+import { literalJs } from './literal_js.mjs';
 
 const args = process.argv.slice(2), iR = args.indexOf('--raiz');
 const RAIZ = iR >= 0 ? resolve(args[iR + 1]) : join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,9 +55,9 @@ try {
   // um toque da caneta (mouse) longe do meio da tela do A
   const m = (type, x, y) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   await m('mousePressed', 380, 520); await m('mouseMoved', 384, 522); await m('mouseReleased', 384, 522); await espera(300);
-  const colar = txt => avaliar(`(() => { const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(txt)});
+  const colar = txt => avaliar(`(() => { const dt = new DataTransfer(); dt.setData('text/plain', ${literalJs(txt)});
     document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true })); })()`);
-  const colado = txt => avaliar(`(() => { const S = window.__lousa.S, t = S.items.find(i => i.type === 'text' && i.text === ${JSON.stringify(txt)});
+  const colado = txt => avaliar(`(() => { const S = window.__lousa.S, t = S.items.find(i => i.type === 'text' && i.text === ${literalJs(txt)});
     return t ? { x: t.x * S.view.zoom + S.view.x, y: t.y * S.view.zoom + S.view.y, w: innerWidth, h: innerHeight } : null; })()`);
   // controle: no próprio A, o colado vai para o canto tocado (P61 C); sem isso o teste de baixo não provaria nada
   await colar('colado no A'); await espera(300);

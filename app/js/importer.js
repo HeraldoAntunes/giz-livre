@@ -1,8 +1,8 @@
 // Giz Livre — © 2026 Heraldo Antunes — Licença MIT (ver LICENSE)
 // Importação de apresentações (.pptx/.odp, via PowerPoint do Windows ou LibreOffice no servidor) e PDF (pdf.js) como
 // páginas com o slide travado no fundo. Antes de inserir, o professor escolhe as páginas numa grade de miniaturas.
-import { newId, wfetch } from './api.js';
-import { makeLayout, pageRect } from './pages.js';
+import { newId, wfetch, readImageFile } from './api.js';
+import { makeLayout, pageRect, MAX_PAGINAS } from './pages.js';
 
 // grava uma imagem (Blob/dataURL) como arquivo no servidor e devolve a URL /assets/...
 export async function uploadAsset(data) {
@@ -15,6 +15,33 @@ export async function uploadAsset(data) {
 
 export const isPptx = f => /\.(pptx?|ppsx?|pps|potx|odp|otp|key)$/i.test(f.name);
 export const isPdf = f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+// F4 (26/11/2026): PNG, JPG, WEBP, GIF (parado, o primeiro quadro) e BMP
+export const isImagem = f => /^image\/(png|jpeg|webp|gif|bmp|x-ms-bmp)$/.test(f.type) || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
+
+// F4: imagens como páginas, uma por página, inteiras e sem distorcer (como os slides); a página tem a proporção da
+// primeira imagem, com o lado maior de 1280 px
+export async function slidesFromImages(files, onProgress = () => {}) {
+  if (!files.length) throw new Error('Nenhuma imagem escolhida.');
+  if (files.length > MAX_PAGINAS) throw new Error(`São ${files.length} imagens; o máximo é ${MAX_PAGINAS} páginas por quadro.`);
+  const srcs = [], sizes = [];
+  for (const [k, f] of files.entries()) {
+    onProgress(`Preparando a imagem ${k + 1} de ${files.length}…`);
+    const im = await readImageFile(f, 3200);
+    let src = im.src;
+    try { src = await uploadAsset(im.src); } catch (e) { console.warn('Imagem guardada dentro do quadro (o envio para a pasta de imagens falhou):', e); }
+    srcs.push(src); sizes.push({ w: im.w, h: im.h });
+  }
+  const s = sizes[0], k = 1280 / Math.max(s.w, s.h);
+  return { size: { w: Math.round(s.w * k), h: Math.round(s.h * k) }, srcs, sizes, videos: [] };
+}
+
+// quadro novo com as imagens, uma por página
+export async function boardFromImages(files, onProgress, titulo) {
+  const { size, srcs, sizes } = await slidesFromImages(files, onProgress);
+  const layout = makeLayout('custom', srcs.length, size);
+  return { version: 2, title: titulo || files[0].name.replace(/\.[^.]+$/, ''), background: { color: '#ffffff', pattern: 'none' },
+    layout, view: null, items: slideItems(layout, srcs, 0, sizes) };
+}
 
 const tempo = s => s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`;
 

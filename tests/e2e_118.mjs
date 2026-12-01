@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria, pastaDeEvidencia } from './temporario.mjs';
+import { literalJs } from './literal_js.mjs';
 
 const args = process.argv.slice(2), iR = args.indexOf('--raiz');
 const RAIZ = iR >= 0 ? resolve(args[iR + 1]) : join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -86,13 +87,15 @@ try {
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers }); };
   const tela = (w, h) => cdp('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
   await cdp('Runtime.enable'); await cdp('Page.enable');
+  // o Edge sem janela às vezes esconde a aba, e a página escondida não recebe quadros de animação (T3)
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }); await cdp('Page.bringToFront');
   await tela(1920, 1080);
   await entrarNoNavegador(cdp, BASE, token);
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('lousa.abas', '{"ocultas":[],"escolhido":true}'); localStorage.setItem('lousa.ajuda', '{"tourVisto":true}'); } catch {}
     Element.prototype.requestFullscreen = function () { return Promise.resolve(); };` });
   const abrir = async id => {
     await cdp('Page.navigate', { url: `${BASE}/#/b/${id}` });
-    await ate(`window.__lousa?.S?.id === ${JSON.stringify(id)}`, 30000); await espera(900);
+    await ate(`window.__lousa?.S?.id === ${literalJs(id)}`, 30000); await espera(900);
     await avaliar(`document.querySelectorAll('dialog[open]').forEach(d => d.close())`);
   };
   // ponto do mundo → tela
@@ -162,7 +165,8 @@ try {
   await espera(300); await tecla('z', 'KeyZ', 90);
   conferir('a lupa abriu', await ateQue(lupa));
   await tecla('Escape', 'Escape', 27);
-  conferir('o 1º Esc fecha a lupa e a apresentação continua', await ateQue(async () => !(await lupa())) && await apresentando());
+  const camadas = () => avaliar(`JSON.stringify({ pop: !document.getElementById('pop').hidden && document.getElementById('pop').textContent.trim().slice(0, 80), lupa: !!document.getElementById('zLens')?.classList.contains('on'), apresentando: document.getElementById('board').classList.contains('present') })`);
+  conferir('o 1º Esc fecha a lupa e a apresentação continua', await ateQue(async () => !(await lupa())) && await apresentando(), await camadas());
   await tecla('Escape', 'Escape', 27); await espera(400);
   conferir('o 2º Esc sai da apresentação', !(await apresentando()));
   // o navegador tirou a tela cheia (o Esc dele) com a lupa aberta: fecha a lupa e continua apresentando
@@ -231,7 +235,7 @@ try {
   const pos = await avaliar(`(() => { const a = document.querySelector('.mk-card[data-mk="p2"] .mk-alca').getBoundingClientRect(), g = document.querySelector('.mk-grupo[data-g="gOutra"]').getBoundingClientRect();
     return [a.x + a.width / 2, a.y + a.height / 2, g.x + 40, g.y + g.height / 2]; })()`);
   // o dedo: PointerEvents de toque (o Input.dispatchTouchEvent trava no Edge sem janela)
-  await avaliar(`(async () => { const [x0, y0, x1, y1] = ${JSON.stringify(pos)}, a = document.querySelector('.mk-card[data-mk="p2"] .mk-alca');
+  await avaliar(`(async () => { const [x0, y0, x1, y1] = ${literalJs(pos)}, a = document.querySelector('.mk-card[data-mk="p2"] .mk-alca');
     const ev = (t, x, y, alvo) => alvo.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, buttons: t === 'pointerup' ? 0 : 1 }));
     ev('pointerdown', x0, y0, a);
     for (let k = 1; k <= 8; k++) { ev('pointermove', x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8, window); await new Promise(r => setTimeout(r, 30)); }
@@ -245,7 +249,9 @@ try {
   await abrir('d1');
   const slide = async () => +(await avaliar(`document.getElementById('ppLabel').textContent`)).split('/')[0];
   const voltar = () => avaliar(`(() => { const b = document.getElementById('ppVoltar'); return b.hidden ? '' : b.textContent.trim(); })()`);
-  const pelaLista = async id => { await avaliar(`document.getElementById('ppMarcadores').click()`); await espera(400);
+  // espera a lista abrir (antes, 400 ms fixos: com o PC ocupado, a linha ainda não existia e o teste parava)
+  const pelaLista = async id => { await avaliar(`document.getElementById('ppMarcadores').click()`);
+    await ate(`!!document.querySelector('#pop .mkl-linha[data-mk="${id}"] .mk-ir')`, 10000);
     await avaliar(`document.querySelector('#pop .mkl-linha[data-mk="${id}"] .mk-ir').click()`); await espera(900); };
   await avaliar(`document.getElementById('bPresent').click()`); await espera(800);
   for (let k = 0; k < 3; k++) { await tecla('PageDown', 'PageDown', 34); await espera(250); }

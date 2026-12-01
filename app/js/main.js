@@ -1,17 +1,17 @@
 // Giz Livre — © 2026 Heraldo Antunes — Licença MIT (ver LICENSE)
 // Galeria de quadros + navegação (#/ = galeria, #/p/<pasta> = pasta da galeria, #/b/<id> = quadro)
 import { listBoards, loadBoard, saveBoard, deleteBoard, setBoardFolder, renameBoard, listTrash, restoreTrash, newId, emptyBoard, autoTitle, download, safeName, readImageFile, initSession, serverInfo, wfetch, sessionLost, temSessao, tokenHeader, listarMarcadores, mudarMarcadores } from './api.js';
-import { initEditor, openBoard, closeBoard, tabletCfg, saveTabletCfg, openBoardId, temPendente, inserirForma, flush, irParaMarcador } from './editor.js';
+import { initEditor, openBoard, closeBoard, tabletCfg, saveTabletCfg, openBoardId, temPendente, inserirForma, flush, irParaMarcador, aplicarMudancaDaIA } from './editor.js';
 import * as MK from './marcadores.js';
 import * as NT from './notas.js';
 import { painelAgentes } from './agente.js';
 import { openTabletSettings } from './tablet.js';
 import { renderToCanvas, itemValido } from './render.js';
-import { boardThumb, makeLayout, SIZES } from './pages.js';
-import { boardFromSlides, uploadAsset, isPptx, isPdf } from './importer.js';
+import { boardThumb, makeLayout, SIZES, exportPdf } from './pages.js';
+import { boardFromSlides, boardFromImages, uploadAsset, isPptx, isPdf, isImagem } from './importer.js';
 import { embedBoard } from './editor.js';
 import { ICON } from './icons.js';
-import { fillIcons, toast, askText, confirmBox, showPop, hidePop, popOpen, aboutBox, dialog } from './ui.js';
+import { fillIcons, toast, askText, confirmBox, choiceBox, showPop, hidePop, popOpen, aboutBox, dialog } from './ui.js';
 import { VERSION } from './version.js';
 import { jaEscolheu, marcarEscolhido, escolherDisciplinas, agruparPorArea, abasOcultas, amostraDaVitrine } from './disciplinas.js';
 import { GROUPS as SHAPE_GROUPS, ALL_SHAPES, shapeSvg, shapeById } from './shapelib.js';
@@ -121,6 +121,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;',
 
 async function showGallery(folder = '') {
   hidePop();
+  if (folder !== curFolder) selQuadros.clear();   // F3: a seleção é da pasta aberta
   curFolder = folder;
   view = 'grid';
   abas('quadros'); contarMarcadores();
@@ -211,7 +212,7 @@ function renderGrid() {
       </div>`).join('')}</div>` : '';
   const fora = curFolder ? boards.filter(b => (b.folder || '') !== curFolder).length : 0;
   const empty = list.length ? '' : q ? (showFolders.length ? '' : '<div class="g-empty">Nenhum quadro com esse nome.</div>')
-    : curFolder ? `<div class="g-empty">Pasta vazia. Mova quadros para cá pelo ⋯ do quadro (Mover para pasta…)${fora ? ' ou escolha agora:' : '.'}
+    : curFolder ? `<div class="g-empty">Pasta vazia. Em "Todos os quadros", arraste um quadro até o cartão desta pasta, ou use o ⋯ do quadro (Mover para pasta…)${fora ? ', ou escolha agora:' : '.'}
         ${fora ? `<div><button class="btn primary" id="gPick">${ICON_FOLDER} Escolher quadros…</button></div>` : ''}</div>` : '';
   const gal = galCfg();
   $('gGrid').dataset.tam = TAMANHOS_CARTAO.some(([k]) => k === gal.tam) ? gal.tam : 'M';
@@ -241,7 +242,12 @@ function renderGrid() {
   });
   ligarFormas();
   $('gGrid').querySelectorAll('.card[data-id]').forEach(c => {
-    c.onclick = e => { if (!e.target.closest('.dots')) location.hash = '#/b/' + c.dataset.id; };
+    c.onclick = e => {
+      if (e.target.closest('.dots') || c.dataset.semClique) return;
+      // F3: Ctrl ou Shift + clique seleciona; com algo selecionado, tocar noutro quadro também
+      if (e.ctrlKey || e.metaKey || e.shiftKey || selQuadros.size) return alternarSelecao(c.dataset.id);
+      location.hash = '#/b/' + c.dataset.id;
+    };
     c.setAttribute('role', 'button');
     c.querySelector('.dots').onclick = e => { e.stopPropagation(); cardMenu(e.currentTarget, c.dataset.id); };
     c.querySelector('.t').title = 'Toque duas vezes para renomear';
@@ -256,8 +262,106 @@ function renderGrid() {
     c.tabIndex = 0;
     c.onkeydown = e => { if (e.key === 'Enter' && e.target === c) location.hash = '#/b/' + c.dataset.id; };   // Enter no botão … abre o menu
   });
+  ligarArrastoQuadros();
+  syncSelecao();
 }
 const refresh = () => view === 'trash' ? showTrash() : showGallery(curFolder);
+
+// ---- F3 (26/11/2026): selecionar quadros e arrastá-los para uma pasta ----
+// Selecionar: Ctrl ou Shift + clique; com o dedo ou a caneta, segurar parado e soltar. Com algo selecionado, tocar noutro
+// quadro também seleciona (Esc ou "Limpar seleção" desfazem). Arrastar: o mouse e a caneta arrastam depois de alguns
+// pixels; o dedo, depois de segurar parado (antes disso, ele rola a galeria). Solto sobre uma pasta, o quadro (ou os
+// selecionados, se ele for um deles) vai para ela; sobre "Todos os quadros", sai da pasta
+let selQuadros = new Set();
+const LIMIAR_ARRASTO = 8, SEGURAR_MS = 450;
+
+function syncSelecao() {
+  const vivos = new Set(boards.map(b => b.id));
+  for (const id of [...selQuadros]) if (!vivos.has(id)) selQuadros.delete(id);
+  $('gGrid').querySelectorAll('.card[data-id]').forEach(c => {
+    const s = selQuadros.has(c.dataset.id);
+    c.classList.toggle('sel', s); c.setAttribute('aria-pressed', s ? 'true' : 'false');
+  });
+  let barra = $('gSelBar');
+  if (!selQuadros.size || view !== 'grid') { barra?.remove(); return; }
+  if (!barra) {
+    barra = document.createElement('div'); barra.id = 'gSelBar'; barra.className = 'g-selbar'; barra.setAttribute('role', 'toolbar');
+    barra.setAttribute('aria-label', 'Quadros selecionados'); $('gallery').appendChild(barra);
+  }
+  const n = selQuadros.size;
+  barra.innerHTML = `<span class="g-selbar-n">${n} quadro${n === 1 ? '' : 's'} selecionado${n === 1 ? '' : 's'}</span>
+    <button class="btn" data-a="mover">${ICON_FOLDER} Mover para a pasta…</button><button class="btn" data-a="limpar">${ICON.close} Limpar seleção</button>`;
+  barra.querySelector('[data-a="mover"]').onclick = e => moveMenu(e.currentTarget, [...selQuadros]);
+  barra.querySelector('[data-a="limpar"]').onclick = () => { selQuadros.clear(); syncSelecao(); };
+}
+function alternarSelecao(id) { if (selQuadros.has(id)) selQuadros.delete(id); else selQuadros.add(id); syncSelecao(); }
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && selQuadros.size && !$('gallery').hidden && !popOpen() && !document.querySelector('dialog[open]')) {
+    selQuadros.clear(); syncSelecao();
+  }
+});
+const semClique = c => { c.dataset.semClique = '1'; setTimeout(() => delete c.dataset.semClique, 0); };
+
+function fantasmaDoCartao(c, n) {
+  const r = c.getBoundingClientRect(), f = c.cloneNode(true), w = Math.min(r.width, 220);
+  f.classList.add('g-fantasma'); f.classList.remove('sel', 'segurado'); f.removeAttribute('id');
+  f.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${w}px;z-index:2147483000;pointer-events:none`;
+  if (n > 1) { const b = document.createElement('span'); b.className = 'g-conta'; b.textContent = n; f.appendChild(b); }
+  document.body.appendChild(f);
+  return { el: f, w };
+}
+
+function ligarArrastoQuadros() {
+  const grid = $('gGrid');
+  const alvoEm = (x, y) => document.elementFromPoint(x, y)?.closest('#gGrid .fcard[data-folder], #gGrid .g-back');
+  const limparAlvo = () => grid.querySelectorAll('.alvo').forEach(x => x.classList.remove('alvo'));
+  grid.querySelectorAll('.card[data-id]').forEach(c => {
+    // o menu de toque longo do navegador não aparece: segurar o dedo é selecionar ou arrastar
+    c.addEventListener('contextmenu', ev => { if (ev.pointerType && ev.pointerType !== 'mouse') ev.preventDefault(); });
+    c.addEventListener('pointerdown', e => {
+      if (e.button > 0 || e.target.closest('.dots') || !e.isPrimary) return;
+      const id = c.dataset.id, x0 = e.clientX, y0 = e.clientY, dedo = e.pointerType === 'touch';
+      let fantasma = null, armado = !dedo, segurou = false, ids = null;
+      const relogio = e.pointerType !== 'mouse'
+        ? setTimeout(() => { segurou = true; armado = true; c.classList.add('segurado'); }, SEGURAR_MS) : 0;
+      const semRolar = ev => { if (armado && dedo) ev.preventDefault(); };   // dedo que segurou: não rola mais a galeria
+      c.addEventListener('touchmove', semRolar, { passive: false });
+      const move = ev => {
+        if (ev.pointerId !== e.pointerId) return;
+        if (!fantasma) {
+          if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < LIMIAR_ARRASTO) return;
+          if (!armado) return fim(ev, true);   // o dedo andou antes de segurar: é rolagem, não arrasto
+          clearTimeout(relogio); c.classList.remove('segurado');
+          ids = selQuadros.has(id) ? [...selQuadros] : [id];
+          try { c.setPointerCapture(ev.pointerId); } catch {}
+          fantasma = fantasmaDoCartao(c, ids.length);
+          grid.classList.add('arrastando');
+        }
+        ev.preventDefault();
+        fantasma.el.style.left = (ev.clientX - fantasma.w / 2) + 'px'; fantasma.el.style.top = (ev.clientY - 24) + 'px';
+        limparAlvo();
+        alvoEm(ev.clientX, ev.clientY)?.classList.add('alvo');
+      };
+      const fim = (ev, cancelado = false) => {
+        if (ev.pointerId !== e.pointerId) return;
+        clearTimeout(relogio); c.classList.remove('segurado');
+        removeEventListener('pointermove', move); removeEventListener('pointerup', fim); removeEventListener('pointercancel', fim);
+        c.removeEventListener('touchmove', semRolar);
+        if (!fantasma) {
+          // segurou parado e soltou: seleciona (ou tira da seleção) sem abrir o quadro
+          if (segurou && !cancelado && ev.type === 'pointerup') { semClique(c); alternarSelecao(id); }
+          return;
+        }
+        fantasma.el.remove(); grid.classList.remove('arrastando'); limparAlvo();
+        semClique(c);
+        if (ev.type !== 'pointerup') return;
+        const sob = alvoEm(ev.clientX, ev.clientY);
+        if (sob) moverComDesfazer(ids, sob.classList.contains('g-back') ? '' : sob.dataset.folder).catch(err => toast(err.message, 'grave'));
+      };
+      addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', fim); addEventListener('pointercancel', fim);
+    });
+  });
+}
 
 // "Nova pasta": pede o nome e abre a pasta (vazia até receber quadros)
 async function newFolder() {
@@ -359,24 +463,47 @@ async function moveBoards(ids, folder) {
   let falhas = 0;
   for (const id of ids) { try { await setBoardFolder(id, folder); } catch { falhas++; } }
   if (falhas) toast(`${falhas} quadro(s) não puderam ser movidos.`, 'grave');
+  return falhas;
 }
 
-// "Mover para pasta…": uma pasta existente, uma nova ou sem pasta
-function moveMenu(anchor, id) {
-  const b = boards.find(x => x.id === id), atual = b?.folder || '';
+// F3 (26/11/2026): mover um ou vários quadros (arrastando ou pelo menu), com "Desfazer" no aviso. Tirar um quadro de
+// outra pasta, o que só acontece com a pesquisa (que mostra todas), pede confirmação, como no "Escolher quadros" (D5)
+async function moverComDesfazer(ids, pasta) {
+  const antes = ids.map(id => [id, boards.find(b => b.id === id)?.folder || '']).filter(([, de]) => de !== pasta);
+  if (!antes.length) return;
+  const outras = [...new Set(antes.map(([, de]) => de).filter(de => de && de !== curFolder))];
+  if (outras.length) {
+    const n = antes.filter(([, de]) => outras.includes(de)).length;
+    if (!await confirmBox('Tirar de outra pasta?', `${n === 1 ? '1 quadro vai sair' : n + ' quadros vão sair'} de ${outras.map(p => '"' + p + '"').join(', ')} e ir ${pasta ? `para "${pasta}"` : 'para a lista principal'}.`, 'Mover mesmo assim')) return;
+  }
+  const falhas = await moveBoards(antes.map(([id]) => id), pasta);
+  selQuadros.clear();
+  await refresh();
+  if (falhas) return;
+  const n = antes.length;
+  toast(`${n === 1 ? 'Quadro movido' : n + ' quadros movidos'} ${pasta ? `para a pasta "${pasta}"` : 'para a lista principal'}`, 'botao', {
+    label: 'Desfazer', fn: async () => {
+      let erro = 0;
+      for (const [id, de] of antes) { try { await setBoardFolder(id, de); } catch { erro++; } }
+      toast(erro ? `${erro} quadro(s) não voltaram.` : 'Movimento desfeito', erro ? 'grave' : 'breve');
+      refresh();
+    } });
+}
+
+// "Mover para pasta…": uma pasta existente, uma nova ou sem pasta; para um quadro ou para os selecionados (F3)
+function moveMenu(anchor, idOuIds) {
+  const ids = Array.isArray(idOuIds) ? idOuIds : [idOuIds];
+  const deles = [...new Set(ids.map(id => boards.find(x => x.id === id)?.folder || ''))];
+  const atual = deles.length === 1 ? deles[0] : null;   // null: os selecionados estão em pastas diferentes
   const outras = folderList().filter(f => f.name !== atual);
-  showPop(anchor, `<h4>Mover para a pasta</h4><div class="menu g-move">
+  showPop(anchor, `<h4>Mover ${ids.length > 1 ? ids.length + ' quadros ' : ''}para a pasta</h4><div class="menu g-move">
     ${outras.map(f => `<button data-f="${esc(f.name)}">${ICON_FOLDER}<span>${esc(f.name)}</span></button>`).join('')}
     ${outras.length ? '<hr>' : ''}
     <button data-a="new">${ICON.plus} Nova pasta…</button>
-    ${atual ? `<button data-a="none">${ICON.back} Sem pasta (lista principal)</button>` : ''}</div>`, p => {
+    ${atual !== '' ? `<button data-a="none">${ICON.back} Sem pasta (lista principal)</button>` : ''}</div>`, p => {
     const go = async folder => {
       hidePop();
-      try {
-        await setBoardFolder(id, folder);
-        toast(folder ? `Movido para a pasta "${folder}"` : 'Movido para a lista principal');
-      } catch (e) { toast(e.message); }
-      refresh();
+      try { await moverComDesfazer(ids, folder); } catch (e) { toast(e.message); refresh(); }
     };
     p.querySelectorAll('[data-f]').forEach(x => x.onclick = () => go(x.dataset.f));
     p.querySelector('[data-a="new"]').onclick = async () => {
@@ -432,6 +559,23 @@ async function createFromSlides(file) {
   } catch (e) { toast(e.message, 'grave'); }
 }
 
+// D2 do F6 (30/11/2026): antes de cada mudança da IA num quadro fechado, o programa guarda a versão anterior (as 20
+// últimas). Aqui o professor escolhe uma e o quadro volta a ela; o estado de agora também fica guardado
+async function versoesDaIA(id, titulo) {
+  let lista = [];
+  try { const r = await wfetch('/api/versoes-ia/' + id); if (r.ok) lista = await r.json(); } catch {}
+  if (!lista.length) return toast('Este quadro não tem versão guardada antes da IA.', 'comum');
+  const quando = ms => new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const v = await choiceBox('Voltar à versão antes da IA', `"${titulo}": escolha como o quadro estava. O estado de agora fica guardado também (dá para voltar de novo).`,
+    lista.slice(0, 20).map(x => [x.nome, `${quando(x.quando)}: ${x.itens} item(ns)${x.paginas ? ', ' + x.paginas + ' página(s)' : ''}`]));
+  if (!v) return;
+  const r = await wfetch('/api/versoes-ia/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: v }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return toast(j.erro || 'Não deu para voltar à versão.', 'grave');
+  toast('O quadro voltou à versão escolhida.', 'comum');
+  refresh();
+}
+
 function cardMenu(anchor, id) {
   const b = boards.find(x => x.id === id);
   showPop(anchor, `<div class="menu">
@@ -441,10 +585,12 @@ function cardMenu(anchor, id) {
     <button data-a="move">${ICON_FOLDER} Mover para pasta…</button>
     <button data-a="png">${ICON.image} Exportar imagem (PNG)</button>
     <button data-a="lousa">${ICON.download} Exportar arquivo .lousa</button>
+    ${b?.versoes_ia ? `<button data-a="versoes">${ICON.undo} Voltar à versão antes da IA…</button>` : ''}
     <hr><button data-a="del" class="danger">${ICON.trash} Excluir</button></div>`, p => {
     const on = (a, fn) => p.querySelector(`[data-a="${a}"]`).onclick = async () => { hidePop(); try { await fn(); } catch (e) { toast(e.message); } };
     on('open', () => { location.hash = '#/b/' + id; });
     on('move', () => moveMenu(anchor, id));
+    if (b?.versoes_ia) on('versoes', () => versoesDaIA(id, b.title));
     on('rename', async () => {
       const t = await askText('Renomear quadro', b.title);
       if (!t) return;
@@ -618,6 +764,23 @@ function renderTrash() {
 // Importa imagens (um quadro por imagem, ex.: quadros exportados de outra lousa) ou arquivos .lousa
 async function importFiles(files) {
   let n = 0;
+  // F4 (26/11/2026): várias imagens de uma vez podem ir num quadro só, uma por página
+  const imagens = files.filter(f => isImagem(f) && !/\.(lousa|json)$/i.test(f.name));
+  if (imagens.length > 1) {
+    const como = await choiceBox(`${imagens.length} imagens`, 'Como importar as imagens escolhidas?', [
+      ['paginas', `Um quadro com as ${imagens.length} imagens, uma por página`], ['cada', 'Um quadro para cada imagem']]);
+    if (!como) return;
+    if (como === 'paginas') {
+      try {
+        const board = await boardFromImages(imagens, (m, a) => toast(m, 'andamento', a), imagens[0].name.replace(/\.[^.]+$/, ''));
+        if (curFolder) board.folder = curFolder;
+        const c = await boardThumb(board);
+        await saveBoard(newId(), board, c.toDataURL('image/png'), true);
+        n++;
+      } catch (e) { toast(e.message, 'grave'); }
+      files = files.filter(f => !imagens.includes(f));
+    }
+  }
   for (const f of files) {
     try {
       let board;
@@ -862,7 +1025,13 @@ async function route() {
     $('board').hidden = false;
     document.title = (data.title || 'Sem título') + ' — Giz Livre';
     openBoard(m[1], data, () => { location.hash = marcador ? '#/marcadores' : folderHash(cleanFolder(data.folder)); });
-    if (marcador) requestAnimationFrame(() => irParaMarcador(marcador));
+    // depois do primeiro quadro de animação ou, com a página escondida (que não recebe quadros), por um relógio: só
+    // pelo quadro de animação, o marcador não abria até a página voltar a aparecer (T3)
+    if (marcador) {
+      let foi = false;
+      const ir = () => { if (!foi) { foi = true; irParaMarcador(marcador); } };
+      requestAnimationFrame(ir); setTimeout(ir, 100);
+    }
     if (formaAoAbrir?.quadro === m[1]) inserirForma(formaAoAbrir.forma);
     formaAoAbrir = null;
     ping();
@@ -967,6 +1136,47 @@ function prefsLocais() {
 // mantém o servidor vivo enquanto houver janela aberta; se ele tiver sido fechado, avisa em vez de "salvar" no vazio.
 // Também conta qual quadro está aberto nesta janela: um agente de IA não grava em quadro aberto.
 const JANELA = newId();
+// F6, parte 6 (30/11/2026): a página espera comandos de um agente de IA pela fila do servidor: mudanças no quadro
+// aberto (nível 4) e, desde a parte 5, gerar o PDF de um quadro (também na galeria). Sem agente, o servidor responde na
+// hora "desligado" e a página só pergunta de novo 30 s depois
+let ouvindoIA = false;
+// parte 5 (decisão D5): o PDF de um quadro, desenhado aqui como o "Exportar PDF" de sempre; o servidor grava o arquivo
+async function exportarPdfDaIA(cmd) {
+  try {
+    if (openBoardId() === cmd.quadro) await flush();   // o que está na tela e ainda não foi gravado entra também
+    const b = await loadBoard(cmd.quadro);
+    const itens = (b.items || []).filter(i => i.revelar == null && !NT.ehNota(i) && !(i.camada === 'rascunho' && b.rascunhoOculto));
+    const pdf = await exportPdf({ ...b, items: itens });
+    const r = await wfetch('/api/agente-vivo/arquivo?id=' + cmd.id, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: pdf });
+    return r.ok ? { ok: true } : { erro: 'não consegui entregar o PDF ao programa' };
+  } catch (e) { return { erro: 'não consegui gerar o PDF: ' + (e?.message || e) }; }
+}
+async function ouvirAgenteIA() {
+  if (ouvindoIA) return;
+  ouvindoIA = true;
+  const pausa = ms => new Promise(r => setTimeout(r, ms));
+  try {
+    while (!window.gizFechando) {
+      let j;
+      try {
+        const r = await wfetch('/api/agente-vivo/fila', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ janela: JANELA }) });
+        if (!r.ok) { await pausa(5000); continue; }
+        j = await r.json();
+      } catch { await pausa(5000); continue; }
+      if (j.desligado) { await pausa(30000); continue; }
+      if (!j.comando) continue;
+      let resp;
+      try {
+        resp = j.comando.tipo === 'exportar_pdf' ? await exportarPdfDaIA(j.comando)
+          : openBoardId() ? await aplicarMudancaDaIA(j.comando, j.perguntar === true) : { erro: 'o quadro não está mais aberto na tela' };
+      } catch (e) { resp = { erro: 'erro na janela: ' + (e?.message || e) }; }
+      try {
+        await wfetch('/api/agente-vivo/resposta', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ janela: JANELA, id: j.comando.id, ok: !!resp.ok, revisao: resp.revisao, erro: resp.erro }) });
+      } catch {}
+    }
+  } finally { ouvindoIA = false; }
+}
 // P67 (09/11/2026): com o Windows sem portas livres, UM aviso falhou com o programa vivo e a página dizia "o programa
 // foi fechado" até o professor fechar a janela. Agora a falha é conferida de novo (3 vezes, 2 s entre elas) antes do
 // aviso, o aviso some quando o programa volta a responder, e o programa registra as falhas no giz-livre.log.
@@ -1029,5 +1239,5 @@ addEventListener('hashchange', route);
 // afins) e marca o endereço com ?caiu=1; aqui o aviso discreto, e a marca sai do endereço
 const PAGINA_CAIU = new URLSearchParams(location.search).has('caiu');
 if (PAGINA_CAIU) try { history.replaceState(null, '', location.pathname + location.hash); } catch {}
-initSession().then(() => { loadExtraFolders(); route(); if (serverInfo().aviso) toast(serverInfo().aviso, 'grave');
+initSession().then(() => { loadExtraFolders(); route(); ouvirAgenteIA(); if (serverInfo().aviso) toast(serverInfo().aviso, 'grave');
   else if (PAGINA_CAIU) toast('A página do Giz Livre caiu e foi reaberta sozinha. O que estava salvo continua no quadro.', 'botao', { label: 'Ok', fn() {} }); }, () => { route(); sessionLost('Não consegui falar com o programa Giz Livre. Abra-o pelo atalho.'); });

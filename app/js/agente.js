@@ -5,6 +5,7 @@
 import { compile, fitFrame, faixaY, plotStrokes, axesStrokes } from './plot.js';
 import { modelo as fnModelo, valoresPadrao } from './fnmodels.js';
 import * as R from './render.js';
+import * as CB from './carimbo.js';
 
 // a mesma reserva do server.py (SRC_RESERVA): forma da biblioteca gravada pelo agente, ainda sem o desenho
 export const SRC_RESERVA = 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E';
@@ -67,6 +68,8 @@ export async function hidratarPendentes(items, deps) {
           x: it.x, y: it.y, w: im.w * k, h: im.h * k, ph: im.h }]);
       } else if (it.gera === 'plot') {
         trocas.set(it.id, grafico(it, deps));
+      } else if (it.gera === 'numero') {   // F6, parte 3: o mesmo carimbo da ferramenta Números (F1)
+        trocas.set(it.id, [CB.itemCarimbo(it.carimbo || {}, it.x + it.w / 2, it.y + it.h / 2, it.id)]);
       } else {
         throw new Error('conteúdo desconhecido');
       }
@@ -112,6 +115,7 @@ const DESCR = {
   1: 'lista e lê os quadros e a biblioteca de formas; não grava nada',
   2: 'cria quadros novos e só mexe nos quadros que ele mesmo criou (inclusive renomear e mover para a lixeira)',
   3: 'também acrescenta conteúdo, renomeia e move para a lixeira quadros seus que estejam fechados (nunca apaga de vez)',
+  4: 'também acrescenta e muda itens no quadro aberto na tela: a mudança aparece na hora, numa entrada do Desfazer, com o selo "IA conectada" e Pausar',
 };
 
 // wfetch: o mesmo do api.js (leva o token da página). O token de agente nunca passa pela página.
@@ -127,17 +131,19 @@ export async function painelAgentes(wfetch, toast) {
       <label class="tb-line"><input type="checkbox" data-a="ligado" ${st.ligado ? 'checked' : ''}> <b>Permitir agentes de IA</b></label>
       <p class="tb-note">Deixa um agente de IA (um cliente compatível com MCP) preparar quadros neste computador
         pelo servidor <code>mcp/giz_livre_mcp.py</code>. Desligado, nenhum agente acessa o Giz Livre. O agente nunca exclui quadros
-        e não grava num quadro aberto na tela.</p>
-      <div class="ag-niveis" ${st.ligado ? '' : 'style="opacity:.5"'}>${[1, 2, 3].map(n => `<label class="tb-line">
+        de vez e só mexe no quadro aberto na tela no nível 4.</p>
+      <div class="ag-niveis" ${st.ligado ? '' : 'style="opacity:.5"'}>${[1, 2, 3, 4].map(n => `<label class="tb-line">
         <input type="radio" name="agNivel" value="${n}" ${st.nivel === n ? 'checked' : ''} ${st.ligado ? '' : 'disabled'}>
         <span><b>${n}. ${esc(st.niveis[n])}</b>: ${DESCR[n]}</span></label>`).join('')}</div>
+      <label class="tb-line" ${st.ligado && st.nivel === 4 ? '' : 'style="opacity:.5"'}><input type="checkbox" data-a="apresentacao" ${st.apresentacao ? 'checked' : ''} ${st.ligado && st.nivel === 4 ? '' : 'disabled'}>
+        <span>Durante a apresentação, perguntar na tela em vez de recusar (a pergunta some em 15 s)</span></label>
       <h4 style="margin:14px 0 4px">O que o agente fez</h4>
       <div class="tb-note" style="max-height:140px;overflow:auto;font-family:Consolas,monospace;white-space:pre">${
         st.registro.length ? st.registro.map(l => esc(l.replace(/\t/g, '  '))).join('\n') : 'Nada registrado ainda.'}</div>
       <div class="acts"><button class="btn primary" data-a="x">Fechar</button></div>`;
-    const grava = async (ligado, nivel) => {
+    const grava = async (ligado, nivel, extra = {}) => {
       try {
-        const r = await wfetch('/api/agentes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ligado, nivel }) });
+        const r = await wfetch('/api/agentes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ligado, nivel, ...extra }) });
         if (!r.ok) throw new Error();
         st = await ler();
       } catch { st = { ...st }; }
@@ -145,6 +151,7 @@ export async function painelAgentes(wfetch, toast) {
     };
     d.querySelector('[data-a="ligado"]').onchange = e => grava(e.target.checked, st.nivel || 2);
     d.querySelectorAll('[name="agNivel"]').forEach(r => r.onchange = () => grava(true, +r.value));
+    d.querySelector('[data-a="apresentacao"]').onchange = e => grava(true, st.nivel, { apresentacao: e.target.checked });
     d.querySelector('[data-a="x"]').onclick = () => { d.close(); d.remove(); };
   };
   desenha();

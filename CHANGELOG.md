@@ -1,5 +1,30 @@
 # Histórico de versões
 
+## 1.21.0 (30/11/2026)
+Agentes de IA bem mais capazes, arrastar quadros para as pastas, importar imagens, cadeado e correções.
+- **Agentes de IA (experimental):** nível 4 novo, "Editar, apagar e trabalhar no quadro aberto". No quadro aberto, o que
+  a IA faz aparece na hora, com aviso e Desfazer, nunca no meio de um traço; o selo "IA conectada" tem Pausar; na
+  apresentação a IA é recusada (ou pergunta na tela, se o professor ligar o ajuste). A IA edita, apaga e reordena itens
+  e páginas, sem apagar nada de vez: num quadro fechado, a versão de antes fica guardada e o … do quadro na galeria tem
+  "Voltar à versão antes da IA". Também põe tabela, seta ligando itens, traço livre, números e imagens; esconde até a
+  aula, marca, organiza em pastas, duplica, procura pelo conteúdo e exporta PDF para Documentos, Área de Trabalho ou
+  Downloads. Com o Giz Livre fechado, a IA o abre escondido, só para ela, e ele fecha sozinho depois de 10 minutos.
+- **Arrastar quadros para as pastas:** na galeria, arraste o cartão até uma pasta (mouse, caneta ou dedo); vários de
+  uma vez com Ctrl ou Shift + clique; o aviso tem Desfazer.
+- **Importar imagens:** PNG, JPG, WEBP, GIF (parado) e BMP. Na galeria, várias de uma vez viram um quadro com uma
+  imagem por página (ou um quadro para cada); no quadro, "Inserir PDF, apresentação ou imagens" põe cada imagem numa
+  página nova.
+- **Cadeado:** na barra da seleção, trava o item no lugar: não move, não muda de tamanho e não sai pela borracha, pelo
+  laço nem pelo Delete; dá para escrever por cima.
+- **Números:** Ctrl+Z, apagar e refazer mudam o próximo número junto (errou o 5 e desfez, o próximo é 5).
+- **Botão das imagens:** o antigo "Parada 5 de 11" agora diz "Imagem 5 de 11" e só aparece com 2 imagens ou mais.
+- **Contraste:** na lousa verde ou preta, os ícones da barra da apresentação ficavam brancos sobre branco; o cursor da
+  Mão agora tem contorno escuro e aparece em qualquer fundo.
+- **Marcadores:** o voo até o marcador termina no ponto certo mesmo com a janela escondida ou coberta, e para se o
+  professor mexer na lousa no meio dele.
+- **Segurança:** validação central dos caminhos de arquivo no servidor (triagem do CodeQL) e bibliotecas da janela
+  atualizadas (url e cookie).
+
 ## 1.20.0 (23/11/2026)
 Abertura de programa profissional, modo Compacto das barras e correções.
 - **Abertura profissional:** ao abrir, aparece na hora uma tela de abertura com o ícone, o nome, a versão e uma barra

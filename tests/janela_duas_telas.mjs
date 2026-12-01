@@ -5,6 +5,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { literalJs } from './literal_js.mjs';
 
 const T = process.argv[2], DUPLICAR = process.argv.includes('--duplicar');
 const EXE = join(T, 'prog', 'GizLivre', 'GizLivre.exe'), DADOS = join(T, 'dados'), CON = join(DADOS, '.agente', 'conexao.json');
@@ -24,11 +25,11 @@ const fecharTudo = pid => ps(`${WIN} [W.U]::EnumWindows({ param($h, $p) $x = 0; 
 const centroX = j => j.x + j.w / 2;
 async function conectar(alvo) {
   const ws = new WebSocket(alvo.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  let n = 0; const pend = new Map(); ws.onmessage = e => { const m = JSON.parse(e.data); pend.get(m.id)?.(m); };
+  let n = 0; const pend = new Map(); ws.onmessage = e => { const m = JSON.parse(e.data), f = pend.get(m.id); if (typeof f === 'function') f(m); };
   const cdp = (method, params = {}) => new Promise(r => { const id = ++n; pend.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
   const avaliar = async e => (await cdp('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true })).result?.result?.value;
   const ateP = async (e, ms = 15000) => ate(async () => { try { return await avaliar(e); } catch { return false; } }, ms);
-  const clicarDeVerdade = async sel => { const c = await avaliar(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  const clicarDeVerdade = async sel => { const c = await avaliar(`(() => { const r = document.querySelector(${literalJs(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     for (const type of ['mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x: c.x, y: c.y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 }); };
   const tecla = async (key, code, vk) => { for (const type of ['rawKeyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: vk }); };
   return { ws, cdp, avaliar, ateP, clicarDeVerdade, tecla };
@@ -93,7 +94,7 @@ try {
     console.log('  depois de sair: ' + JSON.stringify(depois));
     conferir('a lousa volta para a tela do notebook (a principal)', depois.length === 1 && centroX(depois[0]) < 1920, JSON.stringify(depois));
     conferir('no tamanho de antes', depois.length === 1 && Math.abs(depois[0].w - antes[0].w) <= 2 && Math.abs(depois[0].h - antes[0].h) <= 2 && Math.abs(depois[0].x - antes[0].x) <= 2,
-      `antes ${JSON.stringify(antes[0])} depois ${JSON.stringify(depois[0])}`);
+      `antes ${literalJs(antes[0])} depois ${literalJs(depois[0])}`);
     // F5 de verdade abre de novo e o Esc (pela página) sai e fecha
     await Q.avaliar('document.activeElement?.blur()');
     await Q.tecla('F5', 'F5', 116);

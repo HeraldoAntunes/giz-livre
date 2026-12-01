@@ -10,6 +10,7 @@ import http.cookies
 import base64
 import hashlib
 import contextlib
+import copy
 import json
 import math
 import os
@@ -71,7 +72,7 @@ def pasta_dados_padrao() -> Path:
 
 DADOS = pasta_dados_padrao()
 LIXEIRA = DADOS / "lixeira"
-VERSAO = "1.20.0"
+VERSAO = "1.21.0"
 # nomes reservados do Windows (CON, NUL, COM1...) não viram nome de arquivo; \Z e não $, que aceita uma quebra de linha no fim
 ID_OK = re.compile(r"^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\Z)[A-Za-z0-9_-]{1,64}\Z", re.IGNORECASE)
 # arquivo da lixeira: <id>_<AAAAMMDD-HHMMSS>[-n] (o DELETE dá esse nome); barra e ponto nunca passam
@@ -96,6 +97,44 @@ TRAVA_GERAL = threading.Lock()
 ID_RESERVADOS: set = set()   # ids escolhidos por quem vai publicar um quadro novo, antes de o arquivo existir
 
 
+# ---- caminho dentro da pasta (triagem do CodeQL, 25/11/2026) ----
+# Todo nome que chega de um pedido já passa por uma regra fechada (ID_OK, LIXO_OK, PDF_PENDENTE_OK, ASSET_OK) antes de
+# virar caminho. Esta é a segunda camada, num lugar só: o nome é uma parte só (sem barra, sem ".." e sem ":"), não é
+# nome reservado do Windows nem com extensão ("con.json"), e o caminho montado fica dentro da pasta. Não segue link
+# simbólico de propósito: um link dentro da pasta de dados só existe se o próprio professor o fizer no PC dele.
+NOME_ARQUIVO_OK = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}\Z")
+RESERVADO_WINDOWS = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(?:\.|\Z)", re.IGNORECASE)
+
+
+class CaminhoRecusado(ValueError):
+    """Nome que sairia da pasta ou viraria um dispositivo do Windows: nunca chega ao disco."""
+
+
+def dentro_da_pasta(raiz: Path, nome: str) -> Path:
+    if (not isinstance(nome, str) or not NOME_ARQUIVO_OK.match(nome) or ".." in nome or nome.endswith(".")
+            or RESERVADO_WINDOWS.match(nome)):
+        raise CaminhoRecusado(f"nome de arquivo recusado: {nome!r}"[:200])
+    base = os.path.normpath(os.path.abspath(raiz))
+    alvo = os.path.normpath(os.path.join(base, nome))
+    if not alvo.startswith(base + os.sep) or os.path.dirname(alvo) != base:
+        raise CaminhoRecusado(f"caminho fora da pasta: {nome!r}"[:200])
+    return Path(alvo)
+
+
+def arq_quadro(bid: str, ext: str = ".json") -> Path:
+    """O arquivo de um quadro (.json) ou da miniatura dele (.png) na pasta dos quadros."""
+    if not isinstance(bid, str) or not ID_OK.match(bid) or ext not in (".json", ".png"):
+        raise CaminhoRecusado(f"id de quadro recusado: {bid!r}"[:200])
+    return dentro_da_pasta(DADOS, bid + ext)
+
+
+def arq_lixeira(nome: str, ext: str = ".json") -> Path:
+    """Um quadro (ou a miniatura dele) na lixeira: <id>_<AAAAMMDD-HHMMSS>[-n]."""
+    if not isinstance(nome, str) or not LIXO_OK.match(nome) or ext not in (".json", ".png"):
+        raise CaminhoRecusado(f"nome da lixeira recusado: {nome!r}"[:200])
+    return dentro_da_pasta(LIXEIRA, nome + ext)
+
+
 def trava(bid: str) -> threading.Lock:
     with TRAVA_GERAL:
         return TRAVAS.setdefault(bid, threading.Lock())
@@ -104,7 +143,7 @@ def trava(bid: str) -> threading.Lock:
 def id_ocupado(bid: str) -> bool:
     # só o quadro ocupa o id: uma miniatura que ficou para trás (o apagar dela falhou) prendia o id, e restaurar
     # voltava com outro; quem publica tira a avulsa (id_publicavel), e a galeria não mostra miniatura mais velha
-    return (DADOS / f"{bid}.json").exists()
+    return arq_quadro(bid).exists()
 
 
 @contextlib.contextmanager
@@ -124,7 +163,7 @@ def id_publicavel(candidatos):
             with trava(bid):
                 if id_ocupado(bid):
                     continue
-                if not avulsa_resolvida(DADOS / f"{bid}.png"):
+                if not avulsa_resolvida(arq_quadro(bid, ".png")):
                     continue   # a avulsa não sai e viraria a prévia do quadro novo: vai para o candidato seguinte
                 yield bid
                 return
@@ -234,7 +273,7 @@ def marca_da_miniatura(bid: str, st) -> str | None:
     guardada = MARCAS.get(bid)
     if guardada and guardada[:2] == chave:
         return guardada[2]
-    achadas = MARCA_LIDA.findall((DADOS / f"{bid}.png").read_bytes())
+    achadas = MARCA_LIDA.findall(arq_quadro(bid, ".png").read_bytes())
     marca = achadas[-1].decode("ascii") if achadas else None
     with TRAVA_GERAL:
         MARCAS[bid] = (*chave, marca)
@@ -247,7 +286,7 @@ def miniatura_vale(bid: str, resumo: dict) -> bool:
     outro quadro no mesmo id (provas da 1.16.1, B2 e C2). A miniatura sem marca (de antes da 1.16.2) segue a regra da
     hora até a página fazer outra ao fechar o quadro."""
     try:
-        st = (DADOS / f"{bid}.png").stat()
+        st = arq_quadro(bid, ".png").stat()
         marca = marca_da_miniatura(bid, st)
     except OSError:
         return False
@@ -260,10 +299,10 @@ def gravar_miniatura(bid: str, png: bytes, board: dict | None = None) -> bool:
     """Grava a miniatura de um quadro que acabou de ser gravado. Ela é só a prévia da galeria (a página faz outra ao
     fechar o quadro): se falhar, o quadro continua gravado e o pedido não vira erro, que faria a página tentar de novo
     com a revisão velha e cair num falso conflito. A de antes sai, para a galeria não mostrar outro conteúdo."""
-    alvo = DADOS / f"{bid}.png"
+    alvo = arq_quadro(bid, ".png")
     try:
         if board is None:   # quem chama sem o quadro: o que está gravado
-            board = json.loads((DADOS / f"{bid}.json").read_text(encoding="utf-8"))
+            board = json.loads(arq_quadro(bid).read_text(encoding="utf-8"))
         gravar_atomico(alvo, marcar_miniatura(png, impressao_conteudo(board)))
         return True
     except (OSError, ValueError) as e:
@@ -279,27 +318,27 @@ def mover_para_lixeira(bid: str) -> str | None:
     with trava(bid):
         nome = f"{bid}_{carimbo}"
         n = 1   # dois envios do mesmo quadro no mesmo segundo (excluir, desfazer, excluir): não sobrescreve
-        while (LIXEIRA / f"{nome}.json").exists() or (LIXEIRA / f"{nome}.png").exists():
+        while arq_lixeira(nome).exists() or arq_lixeira(nome, ".png").exists():
             n += 1
             nome = f"{bid}_{carimbo}-{n}"
         # troca dentro do mesmo disco (a lixeira fica na pasta dos quadros): ou o quadro foi, ou ficou; um mover que
         # vira copiar e apagar podia deixá-lo nos dois lugares
         movido = False
-        if (DADOS / f"{bid}.json").exists():
+        if arq_quadro(bid).exists():
             try:
-                os.replace(DADOS / f"{bid}.json", LIXEIRA / f"{nome}.json")
+                os.replace(arq_quadro(bid), arq_lixeira(nome))
             except OSError as e:
                 registrar(e)
                 raise
             movido = True
-        mover_miniatura(DADOS / f"{bid}.png", LIXEIRA / f"{nome}.png")
+        mover_miniatura(arq_quadro(bid, ".png"), arq_lixeira(nome, ".png"))
     return nome if movido else None
 
 
 def mudar_nome_ou_pasta(bid: str, titulo: str | None, pasta: str | None) -> dict:
     """Renomear e mudar de pasta (galeria e, desde o F2, o agente): só o nome e a pasta, sem mexer no desenho, na data
     de edição nem na revisão; o contador _meta faz uma janela aberta manter o nome novo ao salvar."""
-    arq = DADOS / f"{bid}.json"
+    arq = arq_quadro(bid)
     with trava(bid):
         if not arq.exists():
             raise FileNotFoundError(bid)
@@ -516,7 +555,7 @@ def mudar_marcadores(pedido: dict) -> dict:
                 grupos = limpar_grupos(grupos)
             gravar_atomico(DADOS / GRUPOS_MARCADORES, json.dumps(grupos, ensure_ascii=False).encode("utf-8"))
     for bid, ops in por_quadro.items():
-        arq = DADOS / f"{bid}.json"
+        arq = arq_quadro(bid)
         with trava(bid):
             if not arq.exists():
                 continue   # o quadro saiu (lixeira) enquanto a galeria mexia: nada a fazer
@@ -584,13 +623,22 @@ def listar_lixeira() -> list:
         except Exception:
             continue
         item = {"nome": arq.stem, "id": m.group(1), "title": str(b.get("title") or "Sem título")[:200],
-                "deleted": int(quando), "thumb": (LIXEIRA / f"{arq.stem}.png").is_file()}
+                "deleted": int(quando), "thumb": arq_lixeira(arq.stem, ".png").is_file()}
         pasta = nome_pasta(b.get("folder"))
         if pasta:
             item["folder"] = pasta
         lista.append(item)
     lista.sort(key=lambda x: (x["deleted"], x["nome"]), reverse=True)
     return lista
+
+
+def contar_versoes_ia(bid: str) -> int:
+    """D2 do F6: quantas versões a IA deixou guardadas deste quadro (a galeria mostra "Voltar à versão antes da IA")."""
+    try:
+        pasta = DADOS / ".agente" / "versoes" / bid
+        return sum(1 for _ in pasta.glob("*.json")) if pasta.is_dir() else 0
+    except OSError:
+        return 0
 
 
 def listar_quadros() -> list:
@@ -605,7 +653,8 @@ def listar_quadros() -> list:
             # confere a cada listagem, fora do resumo guardado, para a galeria não pedir imagem que não existe nem
             # mostrar a de um conteúdo anterior
             r = resumo_quadro(arq)
-            lista.append({**{k: v for k, v in r.items() if not k.startswith("_")}, "thumb": miniatura_vale(arq.stem, r)})
+            lista.append({**{k: v for k, v in r.items() if not k.startswith("_")}, "thumb": miniatura_vale(arq.stem, r),
+                          **({"versoes_ia": n} if (n := contar_versoes_ia(arq.stem)) else {})})
             vistos.add(arq.stem)
         except Exception:
             continue
@@ -784,7 +833,7 @@ class Handler(SimpleHTTPRequestHandler):
                     registrar_agente("estado")
                     return self._json({"versao": VERSAO, "nivel": cfg["nivel"], "nivel_nome": NIVEIS[cfg["nivel"]],
                                        "niveis": NIVEIS, "quadros_abertos": sorted(quadros_abertos()),
-                                       "formatos": ["infinito", *FORMATOS], "controle_ao_vivo": False})
+                                       "formatos": ["infinito", *FORMATOS], "controle_ao_vivo": cfg["nivel"] >= 4})
                 if partes == ["quadros"]:
                     n = limite(50, 200)
                     pasta, busca = nome_pasta(q("pasta")), q("busca").lower()
@@ -809,6 +858,10 @@ class Handler(SimpleHTTPRequestHandler):
                     r = quadro_para_agente(bid, ler_quadro_disco(bid), detalhe)
                     registrar_agente("ler_quadro", bid)
                     return self._json(r)
+                if partes == ["procurar"]:   # F6, parte 2
+                    r = procurar_quadros(q("texto")[:200], limite(30, 100))
+                    registrar_agente("procurar")
+                    return self._json({"achados": r, "total": len(r)})
                 if partes == ["formas"]:
                     n = limite(30, 100)
                     registrar_agente("listar_formas")
@@ -820,6 +873,20 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"modelos": [m for m in indice()["modelos"] if not area or m["area"] == area],
                                        "areas": sorted({m["area"] for m in indice()["modelos"]})})
                 raise RecusaAgente("rota", 404)
+            if partes == ["imagem"]:   # F6, parte 3: PNG ou JPG cru no corpo, para a pasta de imagens
+                precisa(2)
+                corpo = self._corpo("pptx")
+                if corpo is None:
+                    return
+                if len(corpo) > IMAGEM_MAX_MB * MB:
+                    raise RecusaAgente(f"a imagem tem mais de {IMAGEM_MAX_MB} MB")
+                dim = dimensoes_imagem(corpo)
+                try:
+                    src = guardar_asset(corpo)
+                except ValueError:
+                    raise RecusaAgente("só imagens PNG ou JPG (para WEBP, GIF e BMP, use importar_arquivo)")
+                registrar_agente("imagem")
+                return self._json({"src": src, "largura": dim[0] if dim else None, "altura": dim[1] if dim else None})
             if partes == ["importar"]:   # V1 (pacote 1.18): o arquivo vem cru no corpo, até 300 MB
                 precisa(2)
                 corpo = self._corpo("pptx")
@@ -865,6 +932,47 @@ class Handler(SimpleHTTPRequestHandler):
                     raise RecusaAgente("quadro não encontrado", 404)
                 registrar_agente("renomear_quadro", bid)
                 return self._json({"quadro": bid, "titulo": board.get("title", "")})
+            if len(partes) == 3 and partes[0] == "quadros" and partes[2] == "exportar_pdf":   # F6, parte 5
+                bid = id_ok(partes[1])
+                r = exportar_pdf_agente(bid, spec)
+                registrar_agente("exportar_pdf", bid)
+                return self._json({**r, "quadro": bid})
+            if len(partes) == 3 and partes[0] == "quadros" and partes[2] == "marcar":   # F6, parte 4
+                bid = id_ok(partes[1])
+                if not (cfg["nivel"] >= 4 and bid in quadros_abertos()):   # marcar acrescenta: as regras de acrescentar
+                    conferir_quadro_para_agente(bid, cfg)
+                r = marcar_agente(bid, spec, cfg)
+                registrar_agente("marcar", bid)
+                return self._json({**r, "quadro": bid})
+            if len(partes) == 3 and partes[0] == "quadros" and partes[2] in ("editar", "apagar_itens", "mexer_paginas", "esconder"):
+                # F6, parte 1: mudar e tirar o que existe fica no nível 4 (decisão D1)
+                precisa(4)
+                bid = id_ok(partes[1])
+                fazer = {"editar": editar_itens, "apagar_itens": apagar_itens, "mexer_paginas": mexer_paginas,
+                         "esconder": esconder_itens}[partes[2]]
+                r = alterar_quadro(bid, cfg, lambda b: fazer(b, spec))
+                registrar_agente(partes[2], bid)
+                r["quadro"] = bid
+                return self._json(r)
+            if len(partes) == 3 and partes[0] == "quadros" and partes[2] == "pasta":   # F6, parte 2
+                bid = id_ok(partes[1])
+                if not (cfg["nivel"] >= 4 and bid in quadros_abertos()):   # no nível 4, também o quadro aberto
+                    conferir_quadro_para_agente(bid, cfg)
+                elif ler_quadro_disco(bid) is None:
+                    raise RecusaAgente("quadro não encontrado", 404)
+                pasta = spec.get("pasta")
+                if not isinstance(pasta, str):
+                    raise RecusaAgente("pasta: o nome da pasta (vazio tira da pasta)")
+                try:
+                    board = mudar_nome_ou_pasta(bid, None, nome_pasta(pasta))
+                except FileNotFoundError:
+                    raise RecusaAgente("quadro não encontrado", 404)
+                registrar_agente("mover_para_pasta", bid)
+                return self._json({"quadro": bid, "pasta": board.get("folder", "")})
+            if len(partes) == 3 and partes[0] == "quadros" and partes[2] == "duplicar":   # F6, parte 2
+                r = duplicar_quadro_agente(id_ok(partes[1]), spec)
+                registrar_agente("duplicar_quadro", r["quadro"])
+                return self._json(r)
             if len(partes) == 3 and partes[0] == "quadros" and partes[2] in ("itens", "paginas"):
                 bid = id_ok(partes[1])
                 if partes[2] == "paginas":
@@ -886,8 +994,9 @@ class Handler(SimpleHTTPRequestHandler):
                                     raise
                                 raise RecusaAgente(f"item {n} ({str(p.get('tipo'))[:12]}): {e}; nenhum item foi gravado",
                                                    e.status)
-                            board["items"] = [*board["items"], it]
-                            criados.append(it["id"])
+                            novos = it if isinstance(it, list) else [it]   # a tabela vem em vários itens
+                            board["items"] = [*board["items"], *novos]
+                            criados += [i["id"] for i in novos]
                             if aviso and aviso not in avisos:
                                 avisos.append(aviso)
                         r = {"itens_criados": criados}
@@ -1006,9 +1115,15 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             cfg = agente_config()
             return self._json({"ligado": bool(cfg), "nivel": cfg["nivel"] if cfg else NIVEL_PADRAO,
-                               "niveis": NIVEIS, "registro": ultimas_linhas_registro()})
+                               "niveis": NIVEIS, "registro": ultimas_linhas_registro(),
+                               "apresentacao": agente_pergunta_na_apresentacao()})
         if rota == "/api/boards":
             return self._json(listar_quadros())
+        if rota.startswith("/api/versoes-ia/"):   # D2: as versões guardadas antes das mudanças da IA
+            bid = self._id("/api/versoes-ia/")
+            if bid is None:
+                return
+            return self._json(versoes_ia(bid))
         if rota == "/api/marcadores":   # todos os marcadores, de todos os quadros, e os grupos (P65)
             return self._json(listar_marcadores())
         if rota == "/api/info":
@@ -1038,8 +1153,8 @@ class Handler(SimpleHTTPRequestHandler):
         if rota.startswith("/api/lixeira/"):   # miniatura de um quadro da lixeira
             nome = rota[len("/api/lixeira/"):]
             nome = nome[:-4] if nome.endswith(".png") else ""
-            arq = LIXEIRA / f"{nome}.png"
-            if not LIXO_OK.match(nome) or not arq.is_file():
+            arq = arq_lixeira(nome, ".png") if LIXO_OK.match(nome) else None
+            if not arq or not arq.is_file():
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -1048,19 +1163,20 @@ class Handler(SimpleHTTPRequestHandler):
             bid = self._id("/api/boards/")
             if bid is None:
                 return
-            arq = DADOS / f"{bid}.json"
+            arq = arq_quadro(bid)
             if not arq.exists():
                 return self._json({"erro": "não encontrado"}, 404)
             return self._bytes(arq.read_bytes(), "application/json; charset=utf-8")
         if rota.startswith("/api/pdf-pendente/"):   # V1: o PDF que o agente importou, para a página desenhar
-            arq = arquivo_pdf_pendente(rota[len("/api/pdf-pendente/"):])
+            nome = rota[len("/api/pdf-pendente/"):]
+            arq = arquivo_pdf_pendente(nome)
             if not arq or not arq.is_file():
                 return self._json({"erro": "PDF do agente não encontrado"}, 404)
-            return self._bytes(arq.read_bytes(), "application/pdf")
+            return self._bytes(arq.read_bytes(), TIPO_PENDENTE[PDF_PENDENTE_OK.match(nome).group(1)])
         if rota.startswith("/assets/"):
             nome = rota[len("/assets/"):]
-            arq = DADOS / "assets" / nome
-            if not ASSET_OK.match(nome) or not arq.exists():
+            arq = dentro_da_pasta(DADOS / "assets", nome) if ASSET_OK.match(nome) else None
+            if not arq or not arq.exists():
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -1079,9 +1195,9 @@ class Handler(SimpleHTTPRequestHandler):
         if rota.startswith("/thumbs/"):
             nome = rota[len("/thumbs/"):]
             bid = nome[:-4] if nome.endswith(".png") else ""
-            arq = DADOS / f"{bid}.png"
             try:
-                vale = ID_OK.match(bid) and miniatura_vale(bid, resumo_quadro(DADOS / f"{bid}.json"))
+                arq = arq_quadro(bid, ".png")
+                vale = miniatura_vale(bid, resumo_quadro(arq_quadro(bid)))
             except (OSError, ValueError):
                 vale = False
             if not vale:
@@ -1112,8 +1228,12 @@ class Handler(SimpleHTTPRequestHandler):
                 nivel = pacote.get("nivel", NIVEL_PADRAO) if isinstance(pacote, dict) else None
                 if not isinstance(pacote.get("ligado"), bool) or type(nivel) is not int or nivel not in NIVEIS:
                     raise ValueError("pedido inválido")
+                if "apresentacao" in pacote and not isinstance(pacote["apresentacao"], bool):
+                    raise ValueError("pedido inválido")
             except Exception as e:
                 return self._json({"erro": str(e)}, 400)
+            if "apresentacao" in pacote:
+                mudar_pergunta_na_apresentacao(pacote["apresentacao"])
             if pacote["ligado"]:
                 agente_ligar(nivel)
             else:
@@ -1135,14 +1255,14 @@ class Handler(SimpleHTTPRequestHandler):
                 png = base64.b64decode(thumb.split(",", 1)[1], validate=True)
                 revisao = pedido.get("revision")
                 with trava(bid):   # conferido sob a trava: um excluir no meio deixaria a miniatura solta
-                    if not (DADOS / f"{bid}.json").exists():
+                    if not arq_quadro(bid).exists():
                         return self._json({"erro": "quadro não existe"}, 404)
-                    board = json.loads((DADOS / f"{bid}.json").read_text(encoding="utf-8"))
+                    board = json.loads(arq_quadro(bid).read_text(encoding="utf-8"))
                     # a página diz de qual revisão é o desenho: se outra já foi gravada, a miniatura atrasada viraria
                     # a prévia do conteúdo novo (provas da 1.16.2, B3; P63). Sem a revisão (página antiga), como antes
                     if type(revisao) is int and board.get("_rev", 0) != revisao:
                         return self._json({"erro": "miniatura de uma revisão anterior", "revision": board.get("_rev", 0)}, 412)
-                    gravar_atomico(DADOS / f"{bid}.png", marcar_miniatura(png, impressao_conteudo(board)))
+                    gravar_atomico(arq_quadro(bid, ".png"), marcar_miniatura(png, impressao_conteudo(board)))
             except OSError as e:
                 registrar(e)
                 return self._json({"erro": "não consegui gravar a miniatura"}, 500)
@@ -1213,7 +1333,7 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:
             return self._json({"erro": str(e)}, 400)
         with trava(bid):
-            arq = DADOS / f"{bid}.json"
+            arq = arq_quadro(bid)
             try:
                 atual = json.loads(arq.read_text(encoding="utf-8")) if arq.exists() else {}
                 if not isinstance(atual, dict):
@@ -1293,6 +1413,58 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"k": nova_chave()})
         if rota == "/api/abrir-janela":   # o atalho foi aberto de novo nesta conta: outra janela do mesmo programa
             threading.Thread(target=abrir_janela, args=(f"http://127.0.0.1:{PORTA}/",), daemon=True).start()
+            return self._json({"ok": True})
+        if rota.startswith("/api/versoes-ia/"):   # D2: a galeria volta o quadro a uma versão guardada
+            bid = self._id("/api/versoes-ia/")
+            if bid is None:
+                return
+            corpo = self._corpo()
+            if corpo is None:
+                return
+            try:
+                pacote = json.loads(corpo.decode("utf-8") or "{}")
+                board = voltar_versao_ia(bid, pacote.get("nome") if isinstance(pacote, dict) else None)
+            except RecusaAgente as e:
+                return self._json({"erro": str(e)}, e.status)
+            except FileNotFoundError:
+                return self._json({"erro": "versão não encontrada"}, 404)
+            except (ValueError, OSError) as e:
+                return self._json({"erro": str(e)}, 400)
+            return self._json({"ok": True, "title": board.get("title", ""), "revision": board.get("_rev")})
+        if rota == "/api/agente-vivo/arquivo":   # F6, parte 5: o PDF que a janela gerou para o agente
+            cid = self.path.split("?id=", 1)[1] if "?id=" in self.path else ""
+            if not re.fullmatch(r"[0-9a-f]{16}", cid):
+                return self._json({"erro": "id inválido"}, 400)
+            corpo = self._corpo("pdf")
+            if corpo is None:
+                return
+            with VIVO_COND:
+                VIVO_ARQUIVOS[cid] = corpo
+                for k in list(VIVO_ARQUIVOS)[:-5]:   # PDFs que ninguém veio buscar
+                    VIVO_ARQUIVOS.pop(k, None)
+            return self._json({"ok": True})
+        if rota in ("/api/agente-vivo/fila", "/api/agente-vivo/resposta"):   # F6, parte 6
+            corpo = self._corpo()
+            if corpo is None:
+                return
+            try:
+                pacote = json.loads(corpo.decode("utf-8") or "{}")
+                janela = pacote.get("janela") if isinstance(pacote, dict) else None
+                if not isinstance(janela, str) or not JANELA_OK.match(janela):
+                    raise ValueError("janela inválida")
+            except ValueError as e:
+                return self._json({"erro": str(e)}, 400)
+            if rota.endswith("/fila"):
+                cfg = agente_config()
+                if not cfg or cfg["nivel"] < 2:   # sem agente, a página pergunta de novo só bem depois
+                    return self._json({"desligado": True})
+                return self._json({"comando": esperar_comando(janela), "perguntar": agente_pergunta_na_apresentacao()})
+            cid = pacote.get("id")
+            if not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{16}", cid):
+                return self._json({"erro": "id inválido"}, 400)
+            erro = pacote.get("erro")
+            responder_comando(cid, {"ok": pacote.get("ok") is True, "revisao": pacote.get("revisao"),
+                                    "erro": erro[:300] if isinstance(erro, str) else None})
             return self._json({"ok": True})
         if rota == "/api/ping":
             # {janela, quadro}: o quadro aberto em cada janela, para o agente não gravar num quadro que está na tela
@@ -1477,13 +1649,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"erro": str(e)}, 400)
         # Só um pedido pode consumir esta origem da lixeira; o segundo recebe um erro recuperável.
         with trava("lixeira:" + nome):
-            origem = LIXEIRA / f"{nome}.json"
+            origem = arq_lixeira(nome)
             if origem.resolve().parent != LIXEIRA.resolve() or not origem.is_file():
                 return self._json({"erro": "não está na lixeira"}, 404)
             bid = m.group(1)
 
             def candidatos():   # o id de antes; se ocupado, o mesmo com um sufixo sorteado
-                yield bid
+                if ID_OK.match(bid):   # um "con_..." posto à mão na lixeira volta como "con-xxxx"
+                    yield bid
                 while True:
                     yield f"{bid[:55]}-{secrets.token_hex(4)}"
 
@@ -1492,12 +1665,12 @@ class Handler(SimpleHTTPRequestHandler):
                 # a miniatura vai depois e, se não for, sai. Antes ela ia primeiro e, se o quadro não fosse e a volta
                 # dela também falhasse, ficava solta na galeria ocupando o id (auditoria da rc.5)
                 try:
-                    os.replace(origem, DADOS / f"{novo}.json")
+                    os.replace(origem, arq_quadro(novo))
                 except OSError as e:
                     registrar(e)
                     return self._json({"erro": "Não consegui restaurar agora; o quadro continua na lixeira. "
                                                "Tente de novo."}, 500)
-                mover_miniatura(LIXEIRA / f"{nome}.png", DADOS / f"{novo}.png")
+                mover_miniatura(arq_lixeira(nome, ".png"), arq_quadro(novo, ".png"))
             return self._json({"ok": True, "id": novo, "renomeado": novo != bid})
 
 
@@ -1506,7 +1679,9 @@ class Handler(SimpleHTTPRequestHandler):
 # só existe com o interruptor ligado. Outra conta do Windows não lê a pasta de dados, então não usa este canal.
 # O agente só acrescenta conteúdo: nenhuma rota daqui exclui quadro nem move para a lixeira.
 # o nível 4 (controle ao vivo do quadro aberto) volta quando existir; um 4 gravado antes vale como o 3
-NIVEIS = {1: "Só ler", 2: "Criar quadros novos", 3: "Editar quadros fechados"}
+# F6 (30/11/2026): nível 4, decisão D1 do professor: editar, apagar e trabalhar no quadro aberto
+NIVEIS = {1: "Só ler", 2: "Criar quadros novos", 3: "Editar quadros fechados",
+          4: "Editar, apagar e trabalhar no quadro aberto"}
 NIVEL_PADRAO = 2
 VALIDADE_ABERTO = 90                 # s: a página manda /api/ping a cada 30 s com o quadro aberto
 ABERTOS: dict[str, tuple] = {}       # janela -> (id do quadro aberto ou None, instante do último ping)
@@ -1573,10 +1748,23 @@ def agente_config() -> dict | None:
         token = (p / "token").read_text(encoding="utf-8").strip()
     except (OSError, ValueError):
         return None
-    nivel = 3 if nivel == 4 else nivel
     if nivel not in NIVEIS or not re.fullmatch(r"[0-9a-f]{64}", token):
         return None
     return {"nivel": nivel, "token": token}
+
+
+# D4 do F6 (30/11/2026): na apresentação, o agente é recusado; com este ajuste (desligado de fábrica), a janela pergunta
+def agente_pergunta_na_apresentacao() -> bool:
+    return (pasta_agente() / "apresentacao").is_file()
+
+
+def mudar_pergunta_na_apresentacao(ligada: bool) -> None:
+    arq = pasta_agente() / "apresentacao"
+    if ligada:
+        pasta_agente().mkdir(exist_ok=True)
+        gravar_atomico(arq, b"perguntar")
+    else:
+        arq.unlink(missing_ok=True)
 
 
 def agente_ligar(nivel: int) -> None:
@@ -1924,7 +2112,124 @@ def item_do_agente(board: dict, spec: dict) -> tuple:
                 "w": w, "h": h, "size": tam, "color": cor_agente(spec)}, aviso
     if tipo == "grafico":
         return grafico_do_agente(board, spec)
+    if tipo in ("tabela", "seta", "traco", "numero", "imagem"):   # F6, parte 3
+        return itens_novos_do_agente(board, spec, tipo)
     raise RecusaAgente("tipo de item desconhecido")
+
+
+TAM_CARIMBO = {"P": 32, "M": 46, "G": 66, "GG": 92}   # o mesmo de app/js/carimbo.js
+FORMAS_CARIMBO = ("circulo", "quadrado", "losango", "nenhum")
+
+
+def borda_na_direcao(caixa_it: tuple, de: tuple, para: tuple) -> tuple:
+    """Onde a reta de `de` (o centro da caixa) para `para` sai da caixa (x, y, w, h)."""
+    x, y, w, h = caixa_it
+    cx, cy = de
+    dx, dy = para[0] - cx, para[1] - cy
+    if not dx and not dy:
+        return de
+    tx = abs((w / 2) / dx) if dx else math.inf   # quanto da reta cabe até a borda vertical e até a horizontal
+    ty = abs((h / 2) / dy) if dy else math.inf
+    t = min(tx, ty)
+    return cx + dx * t, cy + dy * t
+
+
+def itens_novos_do_agente(board: dict, spec: dict, tipo: str) -> tuple:
+    """F6, parte 3: tabela (vira retângulo, linhas e textos, agrupados), seta ligando dois itens, traço livre, carimbo
+    de número (o mesmo dos Números, F1, com a regra do D13) e imagem já guardada na pasta de imagens."""
+    cor = cor_agente(spec)
+    if tipo == "tabela":
+        linhas = spec.get("linhas")
+        if not isinstance(linhas, list) or not 1 <= len(linhas) <= 30 or not all(isinstance(l, list) and 1 <= len(l) <= 12 for l in linhas):
+            raise RecusaAgente("linhas: lista de 1 a 30 linhas, cada uma com 1 a 12 células (textos)")
+        cels = [[texto_limpo(c if c is not None else "", 300, "célula") for c in l] for l in linhas]
+        nl, nc = len(cels), max(len(l) for l in cels)
+        tam = num_agente(spec, "tamanho", 8, 80, 20.0)
+        larg = num_agente(spec, "largura", 60, 20000, min(largura_util(board), 160.0 * nc))
+        alt_l = num_agente(spec, "altura_linha", tam * 1.4, 400, max(44.0, tam * 2))
+        x, y, aviso = posicionar(board, spec, larg, alt_l * nl)
+        cw, grp, esp = larg / nc, novo_id_item(), num_agente(spec, "espessura", 0.5, 10, 1.5)
+        forma = lambda x1, y1, x2, y2, kind="line": {"id": novo_id_item(), "type": "shape", "kind": kind, "x1": x1, "y1": y1,
+                                                       "x2": x2, "y2": y2, "color": cor, "width": esp, "grp": grp}
+        itens = [forma(x, y, x + larg, y + alt_l * nl, "rect")]
+        itens += [forma(x, y + alt_l * i, x + larg, y + alt_l * i) for i in range(1, nl)]
+        itens += [forma(x + cw * j, y, x + cw * j, y + alt_l * nl) for j in range(1, nc)]
+        cab = spec.get("cabecalho") is True
+        for i, l in enumerate(cels):
+            for j, t in enumerate(l):
+                if not t.strip():
+                    continue
+                it = {"id": novo_id_item(), "type": "text", "x": x + cw * j + 6, "y": y + alt_l * i + (alt_l - tam * 1.3) / 2,
+                      "w": cw - 12, "text": t, "color": cor, "size": tam, "grp": grp}
+                if cab and i == 0:
+                    it["b"] = True
+                itens.append(it)
+        return itens, aviso
+    if tipo == "seta":
+        por_id = {i.get("id"): i for i in board["items"] if isinstance(i, dict)}
+        a, b = por_id.get(spec.get("de")), por_id.get(spec.get("para"))
+        if not a or not b or a is b:
+            raise RecusaAgente("de e para: os ids de dois itens diferentes deste quadro (de ler_quadro)", 404 if (a is None or b is None) else 400)
+        ca, cb = caixa(a), caixa(b)
+        ma, mb = (ca[0] + ca[2] / 2, ca[1] + ca[3] / 2), (cb[0] + cb[2] / 2, cb[1] + cb[3] / 2)
+        folga = 6
+        p1, p2 = borda_na_direcao(ca, ma, mb), borda_na_direcao(cb, mb, ma)
+        d = math.hypot(p2[0] - p1[0], p2[1] - p1[1]) or 1
+        ux, uy = (p2[0] - p1[0]) / d, (p2[1] - p1[1]) / d
+        it = {"id": novo_id_item(), "type": "shape", "kind": "arrow", "x1": p1[0] + ux * folga, "y1": p1[1] + uy * folga,
+              "x2": p2[0] - ux * folga, "y2": p2[1] - uy * folga, "color": cor, "width": num_agente(spec, "espessura", 0.5, 40, 3.0)}
+        if spec.get("seta_dupla") is True:
+            it["both"] = True
+        return it, None
+    if tipo == "traco":
+        pts = spec.get("pontos")
+        if not isinstance(pts, list) or not 2 <= len(pts) <= 5000 or not all(isinstance(q, list) and len(q) == 2 for q in pts):
+            raise RecusaAgente("pontos: lista de 2 a 5000 pontos [x, y]")
+        ox, oy = origem_pagina(board, spec)
+        flat = []
+        for q in pts:
+            flat += [num_agente({"v": q[0]}, "v", -100000, 100000) + ox, num_agente({"v": q[1]}, "v", -100000, 1000000) + oy, 0.5]
+        return {"id": novo_id_item(), "type": "stroke", "tool": "pen", "color": cor,
+                "width": num_agente(spec, "espessura", 0.5, 60, 4.0), "pts": flat}, None
+    if tipo == "numero":
+        tam = spec.get("tamanho", "M")
+        if tam not in TAM_CARIMBO:
+            raise RecusaAgente("tamanho: P, M, G ou GG")
+        formato = spec.get("formato", "circulo")
+        if formato not in FORMAS_CARIMBO:
+            raise RecusaAgente("formato: " + ", ".join(FORMAS_CARIMBO))
+        letras = spec.get("letras") is True
+        L = TAM_CARIMBO[tam]
+        if spec.get("x") is not None and spec.get("y") is not None:   # x e y: o centro do número
+            ox, oy = origem_pagina(board, spec)
+            cx, cy = num_agente(spec, "x", -100000, 100000) + ox, num_agente(spec, "y", -100000, 1000000) + oy
+            x, y, aviso = cx - L / 2, cy - L / 2, None
+        else:
+            x, y, aviso = posicionar(board, spec, L, L)
+        if spec.get("n") is not None:
+            n = int(num_agente(spec, "n", 1, 99999))
+        else:   # a regra do D13: o maior da sequência na página mais 1
+            Lp = board.get("layout") if tem_paginas(board) else None
+            pg = pagina_de(Lp, {"type": "image", "x": x, "y": y, "w": L, "h": L}) if Lp else None
+            n = 1 + max([int(numero((i.get("carimbo") or {}).get("n"))) for i in board["items"] if isinstance(i, dict)
+                         and isinstance(i.get("carimbo"), dict) and bool(i["carimbo"].get("letras")) == letras
+                         and (pg is None or pagina_de(Lp, i) == pg)] or [0])
+        carimbo = {"n": n, "letras": letras, "forma": formato, "preenchido": spec.get("preenchido") is not False,
+                   "tam": tam, "cor": cor_agente(spec, padrao="#c50f1f")}
+        return {"id": novo_id_item(), "type": "pendente", "gera": "numero", "carimbo": carimbo,
+                "x": x, "y": y, "w": L, "h": L}, aviso
+    # imagem: já guardada na pasta de imagens (o conector manda o arquivo antes, pela rota imagem)
+    src = spec.get("src")
+    if not isinstance(src, str) or not MINI_OK.match(src):
+        raise RecusaAgente("src: o endereço /assets/... que a rota imagem devolveu (no conector: caminho do arquivo)")
+    arq = dentro_da_pasta(DADOS / "assets", src.rsplit("/", 1)[1])
+    if not arq.is_file():
+        raise RecusaAgente("src: essa imagem não está na pasta de imagens", 404)
+    dim = dimensoes_imagem(arq.read_bytes()[:256 * 1024]) or (800, 600)
+    w = num_agente(spec, "largura", 8, 20000, float(min(dim[0], largura_util(board))))
+    h = w * dim[1] / dim[0]
+    x, y, aviso = posicionar(board, spec, w, h)
+    return {"id": novo_id_item(), "type": "image", "src": src, "x": x, "y": y, "w": w, "h": h}, aviso
 
 
 def grafico_do_agente(board: dict, spec: dict) -> tuple:
@@ -2009,7 +2314,7 @@ def quadro_para_agente(bid: str, board: dict, detalhe: str) -> dict:
 
 
 def ler_quadro_disco(bid: str) -> dict:
-    arq = DADOS / f"{bid}.json"
+    arq = arq_quadro(bid)
     if not arq.exists():
         raise RecusaAgente("quadro não encontrado", 404)
     try:
@@ -2025,8 +2330,9 @@ def ler_quadro_disco(bid: str) -> dict:
 def conferir_quadro_para_agente(bid: str, cfg: dict, board: dict | None = None) -> dict:
     """As regras de toda gravação do agente: quadro aberto na tela recusa; no nível 2, só os quadros que ele criou."""
     if bid in quadros_abertos():
-        raise RecusaAgente("Este quadro está aberto no Giz Livre. Feche-o (volte à galeria) ou use o controle ao "
-                           "vivo, quando existir. Criar quadros novos e ler continuam liberados.", 409)
+        raise RecusaAgente("Este quadro está aberto no Giz Livre. Feche-o (volte à galeria), ou o professor escolhe o "
+                           "nível 4 no Giz Livre para o agente acrescentar e mudar itens no quadro aberto (a mudança "
+                           "aparece na hora). Criar quadros novos e ler continuam liberados.", 409)
     board = board if board is not None else ler_quadro_disco(bid)
     if cfg["nivel"] < 3 and board.get("criado_por") != "agente":
         raise RecusaAgente("No nível 2 (Criar quadros novos) o agente só mexe nos quadros que ele criou. Para "
@@ -2034,16 +2340,600 @@ def conferir_quadro_para_agente(bid: str, cfg: dict, board: dict | None = None) 
     return board
 
 
+# ---- F6, leva 2 (30/11/2026): editar o que existe, páginas, versões (D2) e organizar ----
+VERSOES_IA = 20                      # D2: as 20 últimas versões de cada quadro mexido pela IA (quadro fechado)
+VERSAO_OK = re.compile(r"^\d{13}(-\d{1,3})?\Z")
+
+
+def pasta_versoes(bid: str) -> Path:
+    """<dados>/.agente/versoes/<id>: a pasta das versões de um quadro (id conferido pela trava central do S1)."""
+    if not ID_OK.match(bid or ""):
+        raise CaminhoRecusado(f"id de quadro recusado: {bid!r}"[:200])
+    return dentro_da_pasta(dentro_da_pasta(pasta_agente(), "versoes"), bid)
+
+
+def guardar_versao_ia(bid: str, board: dict) -> None:
+    """Antes de uma mudança da IA num quadro fechado: guarda como estava (D2) e deixa só as VERSOES_IA mais novas."""
+    pasta = pasta_versoes(bid)
+    pasta.mkdir(parents=True, exist_ok=True)
+    nome, n = str(int(time.time() * 1000)), 1
+    while dentro_da_pasta(pasta, nome + ".json").exists():
+        n += 1
+        nome = f"{int(time.time() * 1000)}-{n}"
+    gravar_atomico(dentro_da_pasta(pasta, nome + ".json"), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    for velha in sorted(pasta.glob("*.json"), key=lambda a: a.name)[:-VERSOES_IA]:
+        apagar_ou_registrar(velha)
+
+
+def versoes_ia(bid: str) -> list:
+    try:
+        pasta = pasta_versoes(bid)
+    except CaminhoRecusado:
+        return []
+    if not pasta.is_dir():
+        return []
+    out = []
+    for arq in sorted(pasta.glob("*.json"), key=lambda a: a.name, reverse=True):
+        if not VERSAO_OK.match(arq.stem):
+            continue
+        try:
+            b = json.loads(arq.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        out.append({"nome": arq.stem, "quando": int(arq.stem.split("-")[0]), "titulo": str(b.get("title") or "Sem título")[:200],
+                    "itens": len(b.get("items") or []), "paginas": int(numero((b.get("layout") or {}).get("count")) or 0) or None})
+    return out
+
+
+def voltar_versao_ia(bid: str, nome: str) -> dict:
+    """A galeria volta o quadro a uma versão guardada; o estado de agora também vira versão (dá para voltar de novo)."""
+    if not isinstance(nome, str) or not VERSAO_OK.match(nome):
+        raise ValueError("versão inválida")
+    if bid in quadros_abertos():
+        raise RecusaAgente("O quadro está aberto numa janela: feche-o para voltar a uma versão.", 409)
+    arq = dentro_da_pasta(pasta_versoes(bid), nome + ".json")
+    if not arq.is_file():
+        raise FileNotFoundError(nome)
+    with trava(bid):
+        versao = json.loads(arq.read_text(encoding="utf-8"))
+        if not isinstance(versao, dict) or not isinstance(versao.get("items"), list):
+            raise ValueError("versão danificada")
+        atual = json.loads(arq_quadro(bid).read_text(encoding="utf-8")) if arq_quadro(bid).exists() else {}
+        if atual:
+            guardar_versao_ia(bid, atual)
+        versao["_rev"] = int(numero(atual.get("_rev"))) + 1
+        versao["_meta"] = int(numero(atual.get("_meta"))) + 1   # uma janela que abrir depois fica com o nome da versão
+        versao["updated"] = int(time.time() * 1000)
+        gravar_atomico(arq_quadro(bid), json.dumps(versao, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    return versao
+
+
+def mover_item(it: dict, dx: float, dy: float) -> dict:
+    """Cópia do item andada (dx, dy), qualquer que seja o tipo."""
+    n = dict(it)
+    if it.get("type") == "stroke" and isinstance(it.get("pts"), list):
+        p = list(it["pts"])
+        for i in range(0, len(p) - 2, 3):
+            p[i], p[i + 1] = numero(p[i]) + dx, numero(p[i + 1]) + dy
+        n["pts"] = p
+    elif it.get("type") == "shape" and it.get("kind") == "polygon" and isinstance(it.get("pts"), list):
+        p = list(it["pts"])
+        for i in range(0, len(p) - 1, 2):
+            p[i], p[i + 1] = numero(p[i]) + dx, numero(p[i + 1]) + dy
+        n["pts"] = p
+    elif it.get("type") == "shape":
+        for k in ("x1", "x2"):
+            n[k] = numero(it.get(k)) + dx
+        for k in ("y1", "y2"):
+            n[k] = numero(it.get(k)) + dy
+    else:
+        n["x"], n["y"] = numero(it.get("x")) + dx, numero(it.get("y")) + dy
+    return n
+
+
+def escalar_item(it: dict, kx: float, ky: float) -> dict:
+    """Cópia do item com o tamanho multiplicado por (kx, ky), preso pelo canto de cima, à esquerda."""
+    x0, y0, _, _ = caixa(it)
+    n = dict(it)
+    if it.get("type") == "stroke" and isinstance(it.get("pts"), list):
+        p = list(it["pts"])
+        for i in range(0, len(p) - 2, 3):
+            p[i], p[i + 1] = x0 + (numero(p[i]) - x0) * kx, y0 + (numero(p[i + 1]) - y0) * ky
+        n["pts"] = p
+    elif it.get("type") == "shape" and it.get("kind") == "polygon" and isinstance(it.get("pts"), list):
+        p = list(it["pts"])
+        for i in range(0, len(p) - 1, 2):
+            p[i], p[i + 1] = x0 + (numero(p[i]) - x0) * kx, y0 + (numero(p[i + 1]) - y0) * ky
+        n["pts"] = p
+    elif it.get("type") == "shape":
+        for k in ("x1", "x2"):
+            n[k] = x0 + (numero(it.get(k)) - x0) * kx
+        for k in ("y1", "y2"):
+            n[k] = y0 + (numero(it.get(k)) - y0) * ky
+    else:
+        n["w"] = numero(it.get("w")) * kx
+        if "h" in it:
+            n["h"] = numero(it.get("h")) * ky
+        if it.get("type") == "text" and numero(it.get("size")):
+            n["size"] = numero(it.get("size")) * min(kx, ky)   # o texto cresce com a caixa
+    return n
+
+
+def item_mexivel(it: dict) -> None:
+    """O agente não mexe no que o professor travou (cadeado, F5) nem no fundo de página importado (PDF, slide)."""
+    if it.get("travado"):
+        raise RecusaAgente(f"o item {it.get('id')} está travado pelo professor (cadeado); ele destrava se quiser")
+    if it.get("locked"):
+        raise RecusaAgente(f"o item {it.get('id')} é o fundo de uma página importada (PDF ou slide); para trocar a "
+                           "página, use mexer_paginas")
+
+
+def origem_pagina(board: dict, spec: dict) -> tuple:
+    """(x, y) do canto da página pedida (`pagina`, a partir de 1); sem página, (0, 0) do quadro."""
+    if spec.get("pagina") is None:
+        return 0.0, 0.0
+    if not tem_paginas(board):
+        raise RecusaAgente("pagina: só em quadro com páginas")
+    L = board["layout"]
+    n = int(numero(L.get("count")) or 1)
+    pg = int(num_agente(spec, "pagina", 1, n))
+    return 0.0, (pg - 1) * (numero(L.get("h")) + numero(L.get("gap")))
+
+
+def editar_itens(board: dict, spec: dict) -> dict:
+    """F6, parte 1: mudanças por id: x e y (do canto do item, contando da página se vier `pagina`), largura e altura
+    (uma só mantém a proporção), cor (#rrggbb) e texto (texto e nota)."""
+    mudancas = spec.get("mudancas")
+    if not isinstance(mudancas, list) or not 1 <= len(mudancas) <= 200 or not all(isinstance(m, dict) for m in mudancas):
+        raise RecusaAgente("mudancas: lista com 1 a 200 pedidos {id, ...}")
+    por_id = {i.get("id"): k for k, i in enumerate(board["items"]) if isinstance(i, dict)}
+    itens = list(board["items"])
+    for n, m in enumerate(mudancas, 1):
+        try:
+            k = por_id.get(m.get("id"))
+            if k is None:
+                raise RecusaAgente(f"id {str(m.get('id'))[:40]!r}: não existe neste quadro (veja ler_quadro)", 404)
+            it = itens[k]
+            item_mexivel(it)
+            campos = set(m) - {"id"}
+            if not campos or not campos <= {"x", "y", "pagina", "largura", "altura", "cor", "texto"}:
+                raise RecusaAgente("use x, y, pagina, largura, altura, cor e texto")
+            x0, y0, w0, h0 = caixa(it)
+            if "largura" in m or "altura" in m:
+                w = num_agente(m, "largura", 4, 20000, w0 or 1) if "largura" in m else None
+                h = num_agente(m, "altura", 4, 20000, h0 or 1) if "altura" in m else None
+                kx = (w / w0) if w is not None and w0 else None
+                ky = (h / h0) if h is not None and h0 else None
+                kx, ky = kx or ky or 1, ky or kx or 1   # só uma: mantém a proporção
+                it = escalar_item(it, kx, ky)
+            if {"x", "y", "pagina"} & campos:
+                ox, oy = origem_pagina(board, m)
+                x1, y1, _, _ = caixa(it)
+                rel_x, rel_y = x1 - ox, y1 - oy
+                if m.get("pagina") is not None and tem_paginas(board):   # sem x/y: o mesmo lugar, na outra página
+                    L = board["layout"]
+                    passo = numero(L.get("h")) + numero(L.get("gap"))
+                    rel_y = y1 - pagina_de(L, it) * passo
+                nx = num_agente(m, "x", -100000, 100000, rel_x) + ox
+                ny = num_agente(m, "y", -100000, 1000000, rel_y) + oy
+                it = mover_item(it, nx - x1, ny - y1)
+            if "cor" in m:
+                it = {**it, "color": cor_agente(m)}
+            if "texto" in m:
+                if it.get("type") not in ("text", "note"):
+                    raise RecusaAgente("texto: só em texto e nota")
+                it = {**it, "text": texto_limpo(m.get("texto"), 20000, "texto")}
+            itens[k] = it
+        except RecusaAgente as e:
+            raise RecusaAgente(f"mudança {n}: {e}; nada foi alterado", e.status)
+    board["items"] = itens
+    return {"itens_mudados": [m["id"] for m in mudancas]}
+
+
+def apagar_itens(board: dict, spec: dict) -> dict:
+    """F6, parte 1: tira itens por id. Nunca de vez: com o quadro aberto, vai para o Desfazer; fechado, a versão de
+    antes fica guardada (D2) e a galeria volta a ela."""
+    ids = spec.get("ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not all(isinstance(i, str) for i in ids):
+        raise RecusaAgente("ids: lista com 1 a 500 ids (de ler_quadro)")
+    por_id = {i.get("id"): i for i in board["items"] if isinstance(i, dict)}
+    faltam = [i for i in ids if i not in por_id]
+    if faltam:
+        raise RecusaAgente(f"ids que não existem neste quadro: {', '.join(faltam[:5])}; nada foi apagado", 404)
+    for i in ids:
+        item_mexivel(por_id[i])
+    fora = set(ids)
+    board["items"] = [i for i in board["items"] if not (isinstance(i, dict) and i.get("id") in fora)]
+    return {"itens_apagados": len(fora)}
+
+
+def mexer_paginas(board: dict, spec: dict) -> dict:
+    """F6, parte 1: apagar, duplicar ou mover uma página. O que está nela vai junto, e os marcadores seguem."""
+    if not tem_paginas(board):
+        raise RecusaAgente("mexer_paginas: só em quadro com páginas")
+    L = dict(board["layout"])
+    n = int(numero(L.get("count")) or 1)
+    passo = numero(L.get("h")) + numero(L.get("gap"))
+    acao = spec.get("acao")
+    if acao not in ("apagar", "duplicar", "mover"):
+        raise RecusaAgente("acao: apagar, duplicar ou mover")
+    p = int(num_agente(spec, "pagina", 1, n)) - 1
+    itens = [i for i in board["items"] if isinstance(i, dict)]
+    na = lambda i: pagina_de(L, i)
+    marcadores = [m for m in board.get("marcadores") or [] if isinstance(m, dict)]
+    pg_mk = lambda m: max(0, min(n - 1, int(numero(m.get("cy")) // passo))) if passo else 0
+
+    def mk_desloca(m, dpag):
+        out = {**m, "cy": numero(m.get("cy")) + dpag * passo}
+        if isinstance(m.get("pagina"), int):
+            out["pagina"] = m["pagina"] + dpag
+        return out
+
+    if acao == "apagar":
+        if n <= 1:
+            raise RecusaAgente("o quadro só tem uma página")
+        for i in itens:
+            if na(i) == p:
+                item_mexivel(i)
+        board["items"] = [deslocar_y(i, -passo) if na(i) > p else i for i in itens if na(i) != p]
+        board["marcadores"] = [mk_desloca(m, -1) if pg_mk(m) > p else m for m in marcadores if pg_mk(m) != p]
+        L["count"] = n - 1
+    elif acao == "duplicar":
+        if n + 1 > MAX_PAGINAS:
+            raise RecusaAgente(f"o quadro pode ter no máximo {MAX_PAGINAS} páginas")
+        copias = [{**deslocar_y(i, passo), "id": novo_id_item()} for i in itens if na(i) == p]
+        for c in copias:
+            c.pop("travado", None)
+        board["items"] = [deslocar_y(i, passo) if na(i) > p else i for i in itens] + copias
+        board["marcadores"] = [mk_desloca(m, 1) if pg_mk(m) > p else m for m in marcadores]
+        L["count"] = n + 1
+    else:
+        q = int(num_agente(spec, "para", 1, n)) - 1
+        ordem = list(range(n))
+        ordem.insert(q, ordem.pop(p))
+        nova = {velha: k for k, velha in enumerate(ordem)}
+        board["items"] = [deslocar_y(i, (nova[na(i)] - na(i)) * passo) if nova[na(i)] != na(i) else i for i in itens]
+        board["marcadores"] = [mk_desloca(m, nova[pg_mk(m)] - pg_mk(m)) if nova[pg_mk(m)] != pg_mk(m) else m for m in marcadores]
+    if not board.get("marcadores"):
+        board.pop("marcadores", None)
+    board["layout"] = L
+    return {"paginas": L["count"]}
+
+
+def esconder_itens(board: dict, spec: dict) -> dict:
+    """F6, parte 4: esconder até a aula (os itens aparecem com Revelar, na ordem da lista) ou mostrar de novo."""
+    ids = spec.get("ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not all(isinstance(i, str) for i in ids):
+        raise RecusaAgente("ids: lista com 1 a 500 ids (de ler_quadro), na ordem em que devem aparecer na aula")
+    por_id = {i.get("id"): i for i in board["items"] if isinstance(i, dict)}
+    faltam = [i for i in ids if i not in por_id]
+    if faltam:
+        raise RecusaAgente(f"ids que não existem neste quadro: {', '.join(faltam[:5])}", 404)
+    mostrar = spec.get("mostrar") is True
+    n = max([int(numero(i.get("revelar"))) for i in board["items"] if isinstance(i, dict) and i.get("revelar") is not None] or [0])
+    ordem = {}
+    for i in ids:
+        if not mostrar and por_id[i].get("revelar") is None and i not in ordem:
+            n += 1
+            ordem[i] = n
+    fora = set(ids)
+    novos = []
+    for i in board["items"]:
+        if isinstance(i, dict) and i.get("id") in fora:
+            if mostrar:
+                i = {k: v for k, v in i.items() if k != "revelar"}
+            elif i["id"] in ordem:
+                i = {**i, "revelar": ordem[i["id"]]}
+        novos.append(i)
+    board["items"] = novos
+    return {"escondidos": 0 if mostrar else len(ordem), "mostrados": len(fora) if mostrar else 0}
+
+
+def novo_marcador(board: dict, spec: dict) -> dict:
+    """O marcador pedido pelo agente: num ponto (x, y da página) ou na página inteira."""
+    nome = re.sub(r"\s+", " ", texto_limpo(spec.get("nome") or "Marcador", 120, "nome", linhas=False)).strip() or "Marcador"
+    L = board.get("layout") if tem_paginas(board) else None
+    ox, oy = origem_pagina(board, spec)
+    if spec.get("x") is not None or spec.get("y") is not None or not L:
+        cx = num_agente(spec, "x", -100000, 100000, 640.0) + ox
+        cy = num_agente(spec, "y", -100000, 1000000, 360.0) + oy
+        w = num_agente(spec, "largura", 50, 20000, 900.0)
+    else:   # a página inteira, como o "Marcar" da apresentação
+        cx, cy, w = numero(L.get("w")) / 2, oy + numero(L.get("h")) / 2, numero(L.get("w"))
+    m = {"id": "mk" + secrets.token_hex(6), "nome": nome, "cx": cx, "cy": cy, "w": w, "criado": int(time.time() * 1000)}
+    if L:
+        m["pagina"] = pagina_de(L, {"type": "image", "x": cx, "y": cy, "w": 0, "h": 0}) + 1
+    return m
+
+
+def marcar_agente(bid: str, spec: dict, cfg: dict) -> dict:
+    """F6, parte 4: um marcador (fitinha) no quadro. Fechado: pelo mesmo caminho da galeria. Aberto (nível 4): pela
+    mudança ao vivo, para a fitinha aparecer na hora e o Ctrl+Z tirar."""
+    if cfg["nivel"] >= 4 and bid in quadros_abertos():
+        feito = {}
+
+        def mudar(b):
+            if len(b.get("marcadores") or []) >= MAX_MARCADORES:
+                raise RecusaAgente(f"Este quadro já tem {MAX_MARCADORES} marcadores.")
+            feito["m"] = novo_marcador(b, spec)
+            b["marcadores"] = [*(b.get("marcadores") or []), feito["m"]]
+            return {}
+        r = alterar_ao_vivo(bid, cfg, mudar)
+        m = feito["m"]
+        return {"marcador": m["id"], "nome": m["nome"], "pagina": m.get("pagina"), "ao_vivo": True, "revisao": r.get("revisao")}
+    board = ler_quadro_disco(bid)
+    m = novo_marcador(board, spec)
+    nome = m["nome"]
+    try:
+        r = mudar_marcadores({"novos": [{"quadro": bid, "marcador": m}]})
+    except ValueError as e:
+        raise RecusaAgente(str(e))
+    return {"marcador": m["id"], "nome": nome, "pagina": m.get("pagina"), "versao_marcadores": r["versoes"].get(bid)}
+
+
+def duplicar_quadro_agente(bid: str, spec: dict) -> dict:
+    """F6, parte 2: cópia de um quadro (ids novos, sem os marcadores), como um quadro do agente."""
+    origem = ler_quadro_disco(bid)
+    titulo = spec.get("titulo")
+    titulo = re.sub(r"\s+", " ", texto_limpo(titulo, 200, "titulo", linhas=False)).strip() if titulo is not None else ""
+    titulo = titulo or (str(origem.get("title") or "Sem título")[:192] + " (cópia)")
+    grupos = {}
+    itens = []
+    for i in origem.get("items") or []:
+        if not isinstance(i, dict):
+            continue
+        c = {**i, "id": novo_id_item()}
+        if i.get("grp"):
+            c["grp"] = grupos.setdefault(i["grp"], novo_id_item())
+        c.pop("travado", None)
+        itens.append(c)
+    board = {k: v for k, v in origem.items() if k not in ("items", "marcadores", "_mkv", "_rev", "_meta", "trazido_de")}
+    board.update({"title": titulo, "items": itens, "criado_por": "agente", "updated": int(time.time() * 1000), "_rev": 1})
+    pasta = nome_pasta(spec.get("pasta")) if spec.get("pasta") is not None else nome_pasta(origem.get("folder"))
+    board.pop("folder", None)
+    if pasta:
+        board["folder"] = pasta
+
+    def candidatos():
+        while True:
+            yield "ag" + format(int(time.time() * 1000), "x") + secrets.token_hex(3)
+
+    with id_publicavel(candidatos()) as novo:
+        gravar_atomico(arq_quadro(novo), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    return {"quadro": novo, "titulo": titulo, "pasta": pasta, "copia_de": bid}
+
+
+def sem_acento(t: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", str(t)) if unicodedata.category(c) != "Mn").lower()
+
+
+def procurar_quadros(texto: str, limite_n: int = 50) -> list:
+    """F6, parte 2: procura pelo conteúdo (título, textos, notas, notas do professor, fórmulas e nomes das formas),
+    sem acento e sem caixa. Devolve o quadro, a página e um trecho."""
+    alvo = sem_acento(texto).strip()
+    if len(alvo) < 2:
+        raise RecusaAgente("texto: pelo menos 2 letras")
+    achados = []
+    for arq in sorted(DADOS.glob("*.json"), key=lambda a: a.stat().st_mtime, reverse=True):
+        if not ID_OK.match(arq.stem):
+            continue
+        try:
+            b = json.loads(arq.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        L = b.get("layout") if tem_paginas(b) else None
+        titulo = str(b.get("title") or "Sem título")
+        if alvo in sem_acento(titulo):
+            achados.append({"quadro": arq.stem, "titulo": titulo, "onde": "título", "trecho": titulo[:160]})
+        for it in b.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            for campo in ("text", "texto", "latex", "nome", "titulo"):
+                v = it.get(campo)
+                if isinstance(v, str) and alvo in sem_acento(v):
+                    k = sem_acento(v).find(alvo)
+                    achados.append({"quadro": arq.stem, "titulo": titulo, "onde": it.get("type"), "id": it.get("id"),
+                                    "pagina": pagina_de(L, it) + 1 if L else None,
+                                    "trecho": v[max(0, k - 50):k + len(alvo) + 70].replace("\n", " ")})
+                    break
+            if len(achados) >= limite_n:
+                return achados
+    return achados
+
+# ---- F6, parte 5 (30/11/2026): exportar o quadro em PDF (decisão D5 do professor) ----
+# Só para Documentos, Área de Trabalho ou Downloads (e subpastas), sem sobrescrever (" (2)"). O PDF é desenhado pela
+# janela do Giz Livre, como o "Exportar PDF" de sempre; sem janela aberta, o agente recebe "abra o Giz Livre".
+PASTAS_EXPORTAR = {"Documentos": "Personal", "Área de Trabalho": "Desktop", "Downloads": "{374DE290-123F-4565-9164-39C4925E467B}"}
+PARTE_PASTA_OK = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,80}\Z")
+VIVO_ARQUIVOS: dict[str, bytes] = {}   # id do comando -> o PDF que a janela gerou
+
+
+def pasta_para_exportar(nome: str) -> Path:
+    if nome not in PASTAS_EXPORTAR:
+        raise RecusaAgente("pasta: Documentos, Área de Trabalho ou Downloads")
+    base = os.environ.get("GIZ_EXPORTAR_BASE")   # os testes nunca gravam nas pastas de verdade do professor
+    if base:
+        return Path(base) / nome
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            return Path(os.path.expandvars(winreg.QueryValueEx(k, PASTAS_EXPORTAR[nome])[0]))
+    except Exception:
+        return Path.home() / {"Documentos": "Documents", "Área de Trabalho": "Desktop", "Downloads": "Downloads"}[nome]
+
+
+def destino_do_pdf(spec: dict, titulo: str) -> Path:
+    """O arquivo novo: <pasta>/<subpasta>/<nome>.pdf, sempre dentro da pasta escolhida e sem sobrescrever."""
+    base = pasta_para_exportar(spec.get("pasta") or "Documentos")
+    sub = spec.get("subpasta") or ""
+    if not isinstance(sub, str):
+        raise RecusaAgente("subpasta: um texto, como Aulas/Física")
+    partes = [x.strip() for x in sub.replace("\\", "/").split("/") if x.strip()]
+    if len(partes) > 5 or any(x in (".", "..") or x.endswith(".") or not PARTE_PASTA_OK.match(x) or RESERVADO_WINDOWS.match(x) for x in partes):
+        raise RecusaAgente("subpasta: até 5 nomes de pasta, sem ..")
+    pasta = base.joinpath(*partes)
+    b, a = os.path.normpath(os.path.abspath(base)), os.path.normpath(os.path.abspath(pasta))
+    if a != b and not a.startswith(b + os.sep):
+        raise RecusaAgente("subpasta: fora da pasta escolhida")
+    nome = spec.get("nome") or titulo or "Quadro"
+    if not isinstance(nome, str):
+        raise RecusaAgente("nome: um texto")
+    nome = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", nome).strip().rstrip(".")[:120] or "Quadro"
+    if nome.lower().endswith(".pdf"):
+        nome = nome[:-4]
+    if RESERVADO_WINDOWS.match(nome):
+        nome = "_" + nome
+    pasta.mkdir(parents=True, exist_ok=True)
+    alvo, k = Path(a) / f"{nome}.pdf", 2
+    while alvo.exists():
+        alvo, k = Path(a) / f"{nome} ({k}).pdf", k + 1
+    return alvo
+
+
+def janela_qualquer_ouvindo() -> str | None:
+    agora = time.time()
+    with VIVO_COND:
+        prontas = sorted(((t, j) for j, t in VIVO_OUVINDO.items() if agora - t <= VIVO_OUVINDO_S), reverse=True)
+    return prontas[0][1] if prontas else None
+
+
+def exportar_pdf_agente(bid: str, spec: dict) -> dict:
+    board = ler_quadro_disco(bid)
+    alvo = destino_do_pdf(spec, str(board.get("title") or "Quadro"))
+    janela = janela_qualquer_ouvindo()
+    if not janela:
+        raise RecusaAgente("Abra o Giz Livre para exportar: o PDF é desenhado pela janela do programa.", 409)
+    resp = pedir_ao_vivo(janela, {"tipo": "exportar_pdf", "quadro": bid})
+    with VIVO_COND:
+        pdf = VIVO_ARQUIVOS.pop(resp.get("_id"), None)
+    if not resp.get("ok") or not pdf:
+        raise RecusaAgente(str(resp.get("erro") or "a janela não conseguiu gerar o PDF")[:300], 409)
+    if not pdf.startswith(b"%PDF-"):
+        raise RecusaAgente("a janela mandou um arquivo que não é PDF", 500)
+    with open(alvo, "xb") as f:   # x: nunca sobrescreve, nem numa corrida
+        f.write(pdf)
+    return {"arquivo": str(alvo), "bytes": len(pdf)}
+
+# ---- F6, parte 6 (30/11/2026): o agente no quadro aberto ----
+# Com o nível 4, a mudança num quadro aberto não vai para o disco: o servidor calcula a diferença (itens novos, mudados
+# e tirados; páginas, título e fundo) e a entrega à janela que tem o quadro, que espera comandos por /api/agente-vivo/fila
+# (até VIVO_FILA_S segundos por pedido). A página aplica tudo numa entrada só do Desfazer, fora de qualquer gesto do
+# professor, grava e responde por /api/agente-vivo/resposta; o agente espera até VIVO_RESPOSTA_S segundos.
+VIVO_FILA_S = 25
+VIVO_RESPOSTA_S = 30
+VIVO_OUVINDO_S = 35          # a janela que perguntou na fila há menos que isto ainda está ouvindo
+VIVO_COND = threading.Condition()
+VIVO_FILAS: dict[str, list] = {}      # janela -> comandos esperando a página
+VIVO_OUVINDO: dict[str, float] = {}   # janela -> última vez que ela perguntou na fila
+VIVO_RESPOSTAS: dict[str, dict] = {}  # id do comando -> resposta da página
+
+
+def janela_ouvindo(bid: str) -> str | None:
+    agora = time.time()
+    with TRAVA_GERAL:
+        janelas = [j for j, (q, t) in ABERTOS.items() if q == bid and agora - t <= VALIDADE_ABERTO]
+    with VIVO_COND:
+        prontas = [j for j in janelas if agora - VIVO_OUVINDO.get(j, 0) <= VIVO_OUVINDO_S]
+    return prontas[0] if prontas else None
+
+
+def diferenca_quadro(antes: dict, depois: dict) -> dict:
+    """O que mudou de `antes` para `depois`: itens novos (na ordem), mudados e tirados (por id), e páginas, título e
+    fundo se mudaram. A página aplica isso por cima do que ela tem (que pode ter mudanças ainda não gravadas)."""
+    a = {i["id"]: i for i in antes.get("items", []) if isinstance(i, dict) and isinstance(i.get("id"), str)}
+    itens = [i for i in depois.get("items", []) if isinstance(i, dict)]
+    ids = {i.get("id") for i in itens}
+    d = {"novos": [i for i in itens if i.get("id") not in a],
+         "mudados": [i for i in itens if i.get("id") in a and i != a[i["id"]]],
+         "tirados": [k for k in a if k not in ids]}
+    for k in ("layout", "title", "background"):
+        if depois.get(k) != antes.get(k):
+            d[k] = depois.get(k)
+    # os marcadores que mudaram (páginas apagadas, duplicadas ou movidas): a janela os leva com o mesmo caminho do
+    # professor (gravação própria, /api/marcadores) e na mesma entrada do Desfazer
+    ma = {m.get("id"): m for m in antes.get("marcadores") or [] if isinstance(m, dict)}
+    md = {m.get("id"): m for m in depois.get("marcadores") or [] if isinstance(m, dict)}
+    saem = [m for k, m in ma.items() if md.get(k) != m]
+    ficam = [m for k, m in md.items() if ma.get(k) != m]
+    if saem or ficam:
+        d["marcadores"] = {"antes": saem, "depois": ficam}
+    return d
+
+
+def pedir_ao_vivo(janela: str, comando: dict) -> dict:
+    comando = {**comando, "id": secrets.token_hex(8)}
+    fim = time.time() + VIVO_RESPOSTA_S
+    with VIVO_COND:
+        VIVO_FILAS.setdefault(janela, []).append(comando)
+        VIVO_COND.notify_all()
+        while comando["id"] not in VIVO_RESPOSTAS:
+            falta = fim - time.time()
+            if falta <= 0:
+                fila = VIVO_FILAS.get(janela, [])
+                if comando in fila:
+                    fila.remove(comando)
+                raise RecusaAgente("A janela do Giz Livre não respondeu a tempo (o professor pode estar com uma "
+                                   "pergunta aberta na tela). Nada mudou; tente de novo.", 504)
+            VIVO_COND.wait(falta)
+        return {**VIVO_RESPOSTAS.pop(comando["id"]), "_id": comando["id"]}
+
+
+def esperar_comando(janela: str) -> dict | None:
+    fim = time.time() + VIVO_FILA_S
+    with VIVO_COND:
+        while True:
+            VIVO_OUVINDO[janela] = time.time()
+            fila = VIVO_FILAS.get(janela)
+            if fila:
+                return fila.pop(0)
+            falta = fim - time.time()
+            if falta <= 0:
+                return None
+            VIVO_COND.wait(min(falta, 5))
+
+
+def responder_comando(cid: str, resposta: dict) -> None:
+    with VIVO_COND:
+        VIVO_RESPOSTAS[cid] = resposta
+        for k in list(VIVO_RESPOSTAS)[:-100]:   # respostas que ninguém veio buscar (o agente desistiu)
+            VIVO_RESPOSTAS.pop(k, None)
+        VIVO_COND.notify_all()
+
+
+def alterar_ao_vivo(bid: str, cfg: dict, mudar) -> dict:
+    if cfg["nivel"] < 4:
+        conferir_quadro_para_agente(bid, cfg, {})   # recusa com a mensagem do quadro aberto
+    janela = janela_ouvindo(bid)
+    if not janela:
+        raise RecusaAgente("O quadro está aberto numa janela do Giz Livre que não recebe o agente (uma versão "
+                           "antiga da página). Peça ao professor para voltar à galeria e abrir o quadro de novo.", 409)
+    with trava(bid):
+        antes = ler_quadro_disco(bid)
+        depois = copy.deepcopy(antes)
+        resultado = mudar(depois)
+    mudanca = diferenca_quadro(antes, depois)
+    resp = pedir_ao_vivo(janela, {"quadro": bid, "mudanca": mudanca})
+    if not resp.get("ok"):
+        raise RecusaAgente(str(resp.get("erro") or "a janela do Giz Livre recusou")[:300], 409)
+    resultado["ao_vivo"] = True
+    if type(resp.get("revisao")) is int:
+        resultado["revisao"] = resp["revisao"]
+    return resultado
+
+
 def alterar_quadro(bid: str, cfg: dict, mudar) -> dict:
     """Lê, confere permissão e quadro aberto, aplica `mudar(board)` e grava com a mesma revisão do PUT da página."""
     if bid in quadros_abertos():
-        conferir_quadro_para_agente(bid, cfg, {})
+        return alterar_ao_vivo(bid, cfg, mudar)
     with trava(bid):
         board = conferir_quadro_para_agente(bid, cfg, ler_quadro_disco(bid))
+        antes = copy.deepcopy(board)
         resultado = mudar(board)
+        guardar_versao_ia(bid, antes)   # D2: a galeria volta a ela ("Voltar à versão antes da IA")
         board["updated"] = int(time.time() * 1000)
         board["_rev"] = board.get("_rev", 0) + 1
-        gravar_atomico(DADOS / f"{bid}.json", json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        gravar_atomico(arq_quadro(bid), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
     resultado["revisao"] = board["_rev"]
     return resultado
 
@@ -2081,7 +2971,7 @@ def criar_quadro_agente(spec: dict) -> dict:
             yield "ag" + format(int(time.time() * 1000), "x") + secrets.token_hex(3)
 
     with id_publicavel(candidatos()) as bid:
-        gravar_atomico(DADOS / f"{bid}.json", json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        gravar_atomico(arq_quadro(bid), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
     return {"quadro": bid, "titulo": titulo, "paginas": board.get("layout", {}).get("count"), "revisao": 1,
             "itens_criados": []}
 
@@ -2109,8 +2999,12 @@ def adicionar_paginas(board: dict, spec: dict) -> dict:
 
 
 # ---- V1 (pacote 1.18): o agente importa PDF ou PowerPoint e vê a página ----
-PDF_PENDENTE_OK = re.compile(r"^[0-9a-f]{40}\Z")
-IMPORTAR_EXTENSOES = (".pdf", ".ppt", ".pptx")
+# F4 (26/11/2026): também "<sha1>.webp", ".gif" ou ".bmp", as imagens que o servidor (só com a biblioteca padrão) não
+# converte: ficam guardadas como o PDF e a página as converte em PNG ao abrir o quadro
+PDF_PENDENTE_OK = re.compile(r"^[0-9a-f]{40}(?:\.(webp|gif|bmp))?\Z")
+IMPORTAR_IMAGENS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+IMPORTAR_EXTENSOES = (".pdf", ".ppt", ".pptx", *IMPORTAR_IMAGENS)
+TIPO_PENDENTE = {None: "application/pdf", "webp": "image/webp", "gif": "image/gif", "bmp": "image/bmp"}
 
 
 def pasta_pdf_pendente() -> Path:
@@ -2118,17 +3012,21 @@ def pasta_pdf_pendente() -> Path:
 
 
 def arquivo_pdf_pendente(nome: str) -> Path | None:
-    return pasta_pdf_pendente() / f"{nome}.pdf" if PDF_PENDENTE_OK.match(nome or "") else None
+    m = PDF_PENDENTE_OK.match(nome or "")
+    if not m:
+        return None
+    return dentro_da_pasta(pasta_pdf_pendente(), nome if m.group(1) else f"{nome}.pdf")
 
 
 def apagar_pdf_pendente(nome: str) -> bool:
-    """Apaga o PDF já desenhado pela página, se nenhum quadro ainda o espera."""
+    """Apaga o PDF (ou a imagem) já desenhado pela página, se nenhum quadro ainda o espera."""
     arq = arquivo_pdf_pendente(nome)
     if not arq or not arq.is_file():
         return False
+    sha = nome.split(".", 1)[0]
     for q in [*DADOS.glob("*.json"), *(DADOS / "lixeira").glob("*.json")]:   # da lixeira também: restaurar traz o PDF
         try:
-            if nome in q.read_text(encoding="utf-8"):
+            if sha in q.read_text(encoding="utf-8"):
                 return False
         except OSError:
             return False
@@ -2186,6 +3084,47 @@ def contar_paginas_pdf(conteudo: bytes) -> int | None:
     return max(achados) if achados else None
 
 
+IMAGEM_MAX_MB = 50   # o mesmo da janela (app/js/api.js)
+
+
+def tipo_da_imagem(dados: bytes) -> str | None:
+    """Pela assinatura do começo do arquivo: "png", "jpg", "webp", "gif", "bmp" ou None."""
+    if dados[:8] == bytes.fromhex("89504e470d0a1a0a"):
+        return "png"
+    if dados[:3] == bytes.fromhex("ffd8ff"):
+        return "jpg"
+    if dados[:4] == b"RIFF" and dados[8:12] == b"WEBP":
+        return "webp"
+    if dados[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if dados[:2] == b"BM" and len(dados) > 26:
+        return "bmp"
+    return None
+
+
+def dimensoes_imagem(dados: bytes) -> tuple[int, int] | None:
+    """Largura e altura de um PNG (cabeçalho IHDR) ou JPEG (marcador SOF), sem biblioteca de imagem."""
+    if dados[:8] == bytes.fromhex("89504e470d0a1a0a") and dados[12:16] == b"IHDR":
+        return int.from_bytes(dados[16:20], "big"), int.from_bytes(dados[20:24], "big")
+    if dados[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(dados):
+            if dados[i] != 0xFF:
+                i += 1
+                continue
+            marca = dados[i + 1]
+            if marca in (0xD8, 0x01) or 0xD0 <= marca <= 0xD7 or marca == 0xFF:
+                i += 2 if marca != 0xFF else 1
+                continue
+            tam = int.from_bytes(dados[i + 2:i + 4], "big")
+            if 0xC0 <= marca <= 0xCF and marca not in (0xC4, 0xC8, 0xCC):
+                return int.from_bytes(dados[i + 7:i + 9], "big"), int.from_bytes(dados[i + 5:i + 7], "big")
+            if tam < 2:
+                return None
+            i += 2 + tam
+    return None
+
+
 def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, paginas: str, pasta: str,
                          cfg: dict) -> dict:
     """O agente manda um .pdf, .ppt ou .pptx. PowerPoint: o mesmo conversor da importação manual monta as páginas no
@@ -2194,10 +3133,24 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
     nome = os.path.basename(str(nome or "").replace("\\", "/"))[:200]
     ext = os.path.splitext(nome)[1].lower()
     if ext not in IMPORTAR_EXTENSOES:
-        raise RecusaAgente("importar_arquivo: só arquivos .pdf, .ppt ou .pptx")
+        raise RecusaAgente("importar_arquivo: só arquivos .pdf, .ppt, .pptx ou imagens .png, .jpg, .webp, .gif e .bmp")
     if not conteudo:
         raise RecusaAgente("o arquivo está vazio")
-    if ext == ".pdf":
+    # F4 (26/11/2026): imagem vira uma página (num quadro novo ou no fim de um quadro com páginas). PNG e JPEG vão direto
+    # para a pasta de imagens; WEBP, GIF e BMP ficam guardados como o PDF e a página os converte ao abrir o quadro
+    imagem = ext in IMPORTAR_IMAGENS
+    imagem_pendente = None
+    if imagem:
+        if len(conteudo) > IMAGEM_MAX_MB * MB:
+            raise RecusaAgente(f"a imagem tem mais de {IMAGEM_MAX_MB} MB")
+        esperado = {".png": "png", ".jpg": "jpg", ".jpeg": "jpg"}.get(ext, ext[1:])
+        if tipo_da_imagem(conteudo) != esperado:
+            raise RecusaAgente(f"o conteúdo não é uma imagem {ext}")
+        if (paginas or "").strip():
+            raise RecusaAgente("paginas: só vale para PDF e PowerPoint; uma imagem vira uma página")
+        if esperado in ("webp", "gif", "bmp"):
+            imagem_pendente = esperado
+    elif ext == ".pdf":
         if b"%PDF-" not in conteudo[:1024]:
             raise RecusaAgente("o conteúdo não é um PDF (falta a marca %PDF no começo)")
     elif conteudo[:4] != (b"PK\x03\x04" if ext == ".pptx" else bytes.fromhex("d0cf11e0")):
@@ -2215,9 +3168,18 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
         if cfg["nivel"] < 3 and destino.get("criado_por") != "agente":
             raise RecusaAgente("No nível 2 (Criar quadros novos) o agente só acrescenta páginas nos quadros que ele "
                                "criou. Para outros quadros fechados, o professor escolhe o nível 3 no Giz Livre.", 403)
-    pdf = conteudo if ext == ".pdf" else None
+    pdf = conteudo if ext == ".pdf" or imagem_pendente else None
     slides, largura, altura = None, 0.0, 0.0
-    if pdf is None:
+    if imagem and not imagem_pendente:
+        dim = dimensoes_imagem(conteudo)
+        if not dim or not all(1 <= v <= 100_000 for v in dim):
+            raise RecusaAgente("não consegui ler o tamanho da imagem")
+        try:
+            slides, (largura, altura) = [guardar_asset(conteudo)], (float(dim[0]), float(dim[1]))
+        except (ValueError, OSError) as e:
+            registrar(e)
+            raise RecusaAgente("não consegui guardar a imagem", 500)
+    elif pdf is None:
         try:
             checar_pptx(conteudo)
         except ValueError as e:
@@ -2244,7 +3206,10 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
     titulo = re.sub(r"\s+", " ", texto_limpo(titulo or os.path.splitext(nome)[0] or "Importado", 200, "titulo",
                                                  linhas=False)).strip() or "Importado"
     agora = int(time.time() * 1000)
-    if slides is not None:
+    if imagem and slides is not None:   # a página tem a proporção da imagem, com o lado maior de 1280 (como na janela)
+        k = 1280.0 / max(largura, altura)
+        w, h = float(round(largura * k)), float(round(altura * k))
+    elif slides is not None:
         w, h = 1280.0, round(1280 * altura / largura) if largura > 0 else 720.0
     else:
         w, h = 1280.0, 720.0   # provisório: a página põe o tamanho do PDF quando desenhar
@@ -2262,14 +3227,15 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
     def pendente_pdf(L: dict, inicio: int, novo: bool) -> dict:
         sha = hashlib.sha1(pdf).hexdigest()
         pasta_pdf_pendente().mkdir(exist_ok=True)
-        arq = pasta_pdf_pendente() / f"{sha}.pdf"
+        arq = dentro_da_pasta(pasta_pdf_pendente(), f"{sha}.{imagem_pendente or 'pdf'}")
         if not arq.is_file():
             gravar_atomico(arq, pdf)
         passo = L["h"] + L["gap"]
         return {"id": novo_id_item(), "type": "pendente", "gera": "pdf", "pdf": sha, "paginas": sel, "modo":
-                "novo" if novo else "fim", "nome": nome, "x": 40, "y": inicio * passo + 40, "w": 600, "h": 80}
+                "novo" if novo else "fim", "nome": nome, "x": 40, "y": inicio * passo + 40, "w": 600, "h": 80,
+                **({"imagem": imagem_pendente} if imagem_pendente else {})}
 
-    n_pdf = contar_paginas_pdf(pdf) if pdf is not None else None
+    n_pdf = 1 if imagem_pendente else contar_paginas_pdf(pdf) if pdf is not None else None
     if quadro:
         def acrescentar(board):
             L = dict(board["layout"])
@@ -2303,15 +3269,18 @@ def importar_para_agente(conteudo: bytes, nome: str, quadro: str, titulo: str, p
                 yield "ag" + format(int(time.time() * 1000), "x") + secrets.token_hex(3)
 
         with id_publicavel(candidatos()) as bid:
-            gravar_atomico(DADOS / f"{bid}.json", json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+            gravar_atomico(arq_quadro(bid), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
         r = {"revisao": 1}
-    r.update({"quadro": bid, "tipo": "pptx" if slides is not None else "pdf"})
+    r.update({"quadro": bid, "tipo": "imagem" if imagem else "pptx" if slides is not None else "pdf"})
     if slides is not None:
         r["paginas_importadas"] = len(slides)
     else:
         total = len(sel) if sel else n_pdf
         r["paginas_importadas"] = total
-        r["observacao"] = ("o PDF ficou guardado no quadro; as páginas são desenhadas quando o professor abrir o "
+        r["observacao"] = (f"a imagem {imagem_pendente.upper()} ficou guardada no quadro; ela vira página quando o "
+                           "professor abrir o quadro no Giz Livre (até lá, ver_pagina mostra só o aviso)"
+                           if imagem_pendente else
+                           "o PDF ficou guardado no quadro; as páginas são desenhadas quando o professor abrir o "
                            "quadro no Giz Livre (até lá, ver_pagina mostra só o aviso)")
     return r
 
@@ -2557,7 +3526,7 @@ def montar_pacote(destino) -> dict:
             try:
                 with trava(bid):
                     dados = arq.read_bytes()
-                    mini = DADOS / f"{bid}.png"
+                    mini = arq_quadro(bid, ".png")
                     png = mini.read_bytes() if mini.is_file() else None
                 board = json.loads(dados.decode("utf-8"))
                 if not isinstance(board, dict):
@@ -2699,7 +3668,7 @@ def trazer_pacote(arquivo) -> dict:
             board["_rev"] = 1
             try:
                 with trava(bid):
-                    arq = DADOS / f"{bid}.json"
+                    arq = arq_quadro(bid)
                     if arq.exists():
                         try:
                             atual = json.loads(arq.read_text(encoding="utf-8"))
@@ -2710,7 +3679,7 @@ def trazer_pacote(arquivo) -> dict:
                             r["iguais"] += 1
                             continue
                         destino = None   # mesmo id, conteúdo diferente: vira cópia
-                    elif not avulsa_resolvida(DADOS / f"{bid}.png"):
+                    elif not avulsa_resolvida(arq_quadro(bid, ".png")):
                         destino = None   # uma avulsa que não sai viraria a prévia deste quadro: vai como cópia
                     else:
                         destino = bid
@@ -2728,7 +3697,7 @@ def trazer_pacote(arquivo) -> dict:
                     sufixo = f" (trazido em {hoje})"
                     board["title"] = titulo[:200 - len(sufixo)] + sufixo
                     with id_publicavel(ids_de_quadro()) as novo:
-                        gravar_atomico(DADOS / f"{novo}.json", json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                        gravar_atomico(arq_quadro(novo), json.dumps(board, ensure_ascii=False, allow_nan=False).encode("utf-8"))
                         if png:
                             gravar_miniatura(novo, png, board)
                     r["copias"] += 1
@@ -3877,6 +4846,9 @@ def janelas_abertas() -> list:
         return []
 
 
+SO_AGENTE_PARADO_S = int(os.environ.get("GIZ_SO_AGENTE_PARADO_S") or 600)   # D3; o teste usa um prazo curto
+
+
 def vigiar_inatividade(srv, limite_s: int, passo: float = 15, dormir=time.sleep, relogio=time.time, reabrir=None,
                        mudo_s: float = 100, limite_trabalho_s: int = 12 * 3600) -> None:
     # a página manda /api/ping a cada 30 s (até 60 s com a janela minimizada); sem sinal por `limite_s`, ninguém está
@@ -3959,6 +4931,9 @@ def main():
     ap.add_argument("--sem-auto-encerrar", action="store_true")
     ap.add_argument("--depois-de-atualizar", action="store_true", help="aberto pelo instalador da atualização")
     ap.add_argument("--pai", type=int, help="PID da janela própria (GizLivre.exe): o servidor sai quando ela sair")
+    # F6, parte 7 (30/11/2026): aberto escondido pelo conector de IA, só para atender o agente (decisão D3 do professor)
+    ap.add_argument("--so-agente", action="store_true",
+                    help="sem janela, só para o conector de IA: exige o agente permitido e fecha com 10 min parado")
     args = ap.parse_args()
     if args.dados:
         DADOS = Path(args.dados).resolve()
@@ -3967,6 +4942,12 @@ def main():
     DADOS.mkdir(parents=True, exist_ok=True)
     LIXEIRA.mkdir(exist_ok=True)
     PORTA = args.porta
+    if args.so_agente:
+        args.sem_janela = True
+        if not agente_config():   # o professor não permitiu agentes de IA: não abre
+            # sem caixa de mensagem: escondido, nada aparece na tela do professor
+            diario("o conector de IA tentou abrir o Giz Livre, mas \"Permitir agentes de IA\" está desligado")
+            return 3
     url = f"http://127.0.0.1:{PORTA}/"
 
     # um Giz Livre desta conta já aberto? (o código do arquivo de conexão confere): só abre outra janela nele
@@ -4018,6 +4999,10 @@ def main():
             threading.Thread(target=fechar_janelas_antigas, args=(velhas,), daemon=True).start()
         if WINDOWS:
             threading.Thread(target=marcar_janelas_na_barra, args=(threading.Event(),), daemon=True).start()
+    if args.so_agente:   # fecha sozinho depois de 10 min sem pedido nenhum (D3)
+        threading.Thread(target=vigiar_inatividade, args=(srv, SO_AGENTE_PARADO_S),
+                         kwargs={"limite_trabalho_s": SO_AGENTE_PARADO_S, "passo": min(15, max(1, SO_AGENTE_PARADO_S / 3))},
+                         daemon=True).start()
     if not args.sem_auto_encerrar and not args.sem_janela:
         AUTO_ENCERRAR = True
         threading.Thread(target=vigiar_inatividade, args=(srv, 3 * 60),
@@ -4033,7 +5018,8 @@ def main():
             threading.Timer(8, fechar_janelas_do_edge, args=(velhas,)).start()
         AVISO_JANELA = aviso_instalacao_para_todos()
     gravar_conexao()
-    diario(f"aberto: Giz Livre {VERSAO}, porta {PORTA}" + (" (depois de atualizar)" if args.depois_de_atualizar else ""))
+    diario(f"aberto: Giz Livre {VERSAO}, porta {PORTA}" + (" (depois de atualizar)" if args.depois_de_atualizar else "")
+           + (" (escondido, para o conector de IA)" if args.so_agente else ""))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

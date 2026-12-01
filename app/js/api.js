@@ -221,8 +221,14 @@ export function safeName(s) {
   return (s || 'quadro').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'quadro';
 }
 
-// Lê um arquivo de imagem e devolve {src, w, h}, reduzindo para no máximo `max` px
+// Lê um arquivo de imagem e devolve {src, w, h}, reduzindo para no máximo `max` px. F4 (26/11/2026): WEBP, GIF e BMP
+// sempre passam pelo desenho num canvas e saem em PNG (o GIF animado fica parado no primeiro quadro), porque a pasta de
+// imagens do servidor só guarda PNG e JPEG; antes eles ficavam embutidos no quadro, e o BMP pesava muito
+export const IMAGEM_MAX_MB = 50;
 export function readImageFile(file, max = 2400) {
+  if (file.size > IMAGEM_MAX_MB * 1024 * 1024) {
+    return Promise.reject(new Error(`A imagem ${file.name} tem mais de ${IMAGEM_MAX_MB} MB. Reduza o tamanho dela e tente de novo.`));
+  }
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onerror = () => reject(fr.error);
@@ -233,7 +239,8 @@ export function readImageFile(file, max = 2400) {
         let w = img.naturalWidth || 800, h = img.naturalHeight || 600;
         const isSvg = file.type === 'image/svg+xml';
         const k = Math.min(1, max / Math.max(w, h));
-        if (k < 1 || isSvg) {
+        const pngOuJpeg = /^image\/(png|jpeg)$/.test(file.type) || (!file.type && /\.(png|jpe?g)$/i.test(file.name || ''));
+        if (k < 1 || isSvg || !pngOuJpeg) {
           w = Math.round(w * k); h = Math.round(h * k);
           const c = document.createElement('canvas');
           c.width = w; c.height = h;

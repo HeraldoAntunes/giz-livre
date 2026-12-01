@@ -40,12 +40,12 @@ folhas técnicas, fórmulas e ferramentas de professor. Livre, gratuita e sem in
 
 ### Qual arquivo baixar?
 
-Versão atual: **1.20.0**.
+Versão atual: **1.21.0**.
 
 | Para quê | Baixar |
 |---|---|
-| **Instalar no computador (Windows)** | [**Instalar-GizLivre-1.20.0.zip**](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.20.0/Instalar-GizLivre-1.20.0.zip) |
-| Usar sem instalar (versão portátil, para pendrive) | [GizLivre-1.20.0-portatil.zip](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.20.0/GizLivre-1.20.0-portatil.zip) |
+| **Instalar no computador (Windows)** | [**Instalar-GizLivre-1.21.0.zip**](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.21.0/Instalar-GizLivre-1.21.0.zip) |
+| Usar sem instalar (versão portátil, para pendrive) | [GizLivre-1.21.0-portatil.zip](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.21.0/GizLivre-1.21.0-portatil.zip) |
 | Linux (Ubuntu/Debian), em testes | [giz-livre_1.17.2_all.deb](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.17.2/giz-livre_1.17.2_all.deb) · outro Linux (Fedora, Arch...): [giz-livre-1.17.2-linux-usuario.tar.gz](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.17.2/giz-livre-1.17.2-linux-usuario.tar.gz), que instala só para o seu usuário, sem pedir senha de administrador |
 
 Para instalar: extraia o zip inteiro (botão direito, "Extrair tudo") e abra o `GizLivre.exe` da pasta. Ele pergunta

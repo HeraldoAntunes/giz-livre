@@ -11,27 +11,34 @@ Protocolo: JSON-RPC 2.0, uma mensagem por linha (initialize, tools/list, tools/c
 import argparse
 import json
 import os
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSAO = "1.20.0"
+VERSAO = "1.21.0"
 PROTOCOLOS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CONGELADO = getattr(sys, "frozen", False)
 RAIZ = Path(sys.executable).resolve().parent if CONGELADO else Path(__file__).resolve().parent.parent
 
 INSTRUCOES = (
     "Ferramentas para preparar aulas no Giz Livre (lousa digital offline). O agente cria quadros novos e acrescenta "
-    "textos, notas, formas, fórmulas LaTeX e gráficos; importa PDF e PowerPoint deste computador como páginas "
+    "textos, notas, formas, fórmulas LaTeX e gráficos; no nível 4, edita e apaga itens por id (editar_itens, "
+    "apagar_itens; nunca de vez) e mexe nas páginas (mexer_paginas); organiza (mover_para_pasta, duplicar_quadro, "
+    "procurar pelo conteúdo); tabela, seta entre itens, traço, Números e imagem em adicionar_itens; esconde até a aula "
+    "e marca (esconder_itens, marcar); exporta PDF (exportar_pdf); importa PDF, PowerPoint e imagens deste computador como páginas "
     "(importar_arquivo), vê uma página com a imagem dela (ver_pagina), renomeia quadros e move para a lixeira da "
     "galeria (o professor restaura por lá); nunca apaga nada de vez. Posições em px (96 por polegada): com "
     "`pagina` (1, 2...), x e y contam a partir do canto da página; sem x/y, o item entra abaixo do último item da "
     "página. Para vários itens no mesmo quadro, prefira adicionar_itens (uma chamada, uma gravação, tudo ou nada) "
     "em vez de uma chamada por item. Notas são para lembretes curtos (de 120 a 600 px de largura, altura de 0,75 a 2 "
-    "vezes a largura); texto longo vai em escrever_texto. Quadros abertos na tela não aceitam gravação: peça ao "
-    "professor para voltar à galeria. Fórmulas e gráficos aparecem quando o professor abrir o quadro.")
+    "vezes a largura); texto longo vai em escrever_texto. Quadro aberto na tela: só no nível 4 do Giz Livre; aí a "
+    "mudança aparece na hora para o professor, numa entrada do Desfazer, e pode ser recusada (o professor desenhando, "
+    "apresentando ou com o agente pausado: tente de novo depois). Nos outros níveis, peça ao professor para voltar à "
+    "galeria. Fórmulas e gráficos aparecem quando o professor abrir o quadro.")
 
 # ---------------- onde estão os quadros e o token de agente ----------------
 
@@ -62,10 +69,70 @@ class Falha(Exception):
     """Erro com mensagem pronta para o agente."""
 
 
+def programa_do_servidor() -> tuple | None:
+    """F6, parte 7: o Python e o server.py para abrir o Giz Livre escondido. Primeiro o indicado (GIZ_PYTHON e
+    GIZ_SERVIDOR, como na janela própria e nos testes); depois o programa instalado (a mesma versão da janela); por fim
+    o server.py ao lado deste conector (código-fonte ou cópia portátil), com o Python que roda o conector."""
+    py, srv = os.environ.get("GIZ_PYTHON"), os.environ.get("GIZ_SERVIDOR")
+    if py and srv and Path(py).is_file() and Path(srv).is_file():
+        return Path(py), Path(srv)
+    if os.name == "nt":
+        prog = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Programs" / "Giz Livre"
+        if (prog / "python" / "pythonw.exe").is_file() and (prog / "servidor" / "server.py").is_file():
+            return prog / "python" / "pythonw.exe", prog / "servidor" / "server.py"
+    if not CONGELADO:
+        for srv in (RAIZ / "server.py", RAIZ / "servidor" / "server.py"):
+            if srv.is_file():
+                return Path(sys.executable), srv
+    return None
+
+
 class Cliente:
     def __init__(self, dados: str | None, porta: int | None):
         self.pastas = pastas_candidatas(dados)
+        self._dados = dados or os.environ.get("GIZ_LIVRE_DADOS")
         self._porta = porta
+        self._abriu = False
+
+    def abrir_escondido(self) -> bool:
+        """F6, parte 7 (decisão D3 do professor): o Giz Livre está fechado e o agente está permitido (o token existe só
+        com "Permitir agentes de IA" ligado). Abre o servidor sem janela, só para o agente; ele fecha sozinho com
+        10 min parado e, se o professor abrir o Giz Livre, a janela assume no lugar dele."""
+        if self._abriu:
+            return False
+        self._abriu = True
+        alvo = programa_do_servidor()
+        if not alvo:
+            return False
+        py, srv = alvo
+        cmd = [str(py), str(srv), "--so-agente"]
+        if self._dados:
+            cmd += ["--dados", str(Path(self._dados).resolve())]
+        if self._porta:
+            cmd += ["--porta", str(self._porta)]
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+        extra = {"creationflags": 0x08000000 | 0x00000008} if os.name == "nt" else {"start_new_session": True}
+        try:
+            self._filho = subprocess.Popen(cmd, cwd=str(srv.parent), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True, **extra)
+        except OSError:
+            return False
+        fim = time.time() + 30
+        while time.time() < fim:   # espera o servidor responder (a porta sai do conexao.json que ele grava)
+            try:
+                url = f"http://127.0.0.1:{self.porta}/api/agente/estado"
+                req = urllib.request.Request(url, headers={"Host": f"127.0.0.1:{self.porta}", "X-Agente": self.token()})
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    r.read()
+                return True
+            except urllib.error.HTTPError:
+                return True   # respondeu (com recusa): está no ar
+            except (urllib.error.URLError, OSError):
+                # saiu logo (outro Giz Livre desta conta já assumiu, ou um server.py antigo sem --so-agente)
+                if self._filho.poll() is not None and self._filho.returncode != 0:
+                    return False
+                time.sleep(0.3)
+        return False
 
     @property
     def porta(self) -> int:
@@ -99,7 +166,7 @@ class Cliente:
                     "\"Permitir agentes de IA\" (menu do quadro ou botão Agentes de IA na galeria).")
 
     def pedir(self, metodo: str, rota: str, corpo: dict | None = None, consulta: dict | None = None,
-              bruto: bytes | None = None, prazo: int = 30) -> dict:
+              bruto: bytes | None = None, prazo: int = 45) -> dict:   # o quadro aberto espera a janela até 30 s
         url = f"http://127.0.0.1:{self.porta}/api/agente/{rota}"
         if consulta:
             q = {k: v for k, v in consulta.items() if v is not None and v != ""}
@@ -120,8 +187,11 @@ class Cliente:
                     erro = None
             raise Falha(erro or f"o Giz Livre recusou o pedido (HTTP {e.code})")
         except (urllib.error.URLError, OSError):
-            raise Falha("O Giz Livre não está aberto. Peça ao professor para abrir o Giz Livre e ligar "
-                        "\"Permitir agentes de IA\".")
+            # fechado: com o agente permitido (o token existe), abre escondido e tenta de novo uma vez (F6, parte 7)
+            if self.abrir_escondido():
+                return self.pedir(metodo, rota, corpo, consulta, bruto, prazo)
+            raise Falha("O Giz Livre não está aberto e não deu para abri-lo escondido. Peça ao professor para abrir o "
+                        "Giz Livre e ligar \"Permitir agentes de IA\".")
 
 
 # ---------------- ferramentas ----------------
@@ -191,10 +261,16 @@ FERRAMENTAS = [
                "mesmos campos da ferramenta de um item: texto (escrever_texto), nota (escrever_nota), forma "
                "(inserir_forma; `forma` = id da biblioteca), geometria (desenhar_forma_geometrica; aqui `forma` = "
                "line, arrow, rect, ellipse ou triangle), latex (inserir_latex), grafico (desenhar_grafico). Sem x/y, "
-               "cada item entra abaixo do anterior.", {
+               "cada item entra abaixo do anterior. Também (F6): tabela {linhas: [[célula, ...], ...] até 30x12, "
+               "cabecalho (1ª linha em negrito), largura, altura_linha, tamanho, cor}; seta {de, para: ids de dois "
+               "itens; seta_dupla, espessura, cor}; traco {pontos: [[x, y], ...] de 2 a 5000, espessura, cor}; numero "
+               "{x, y (o centro), tamanho P/M/G/GG, formato circulo/quadrado/losango/nenhum, preenchido, letras, cor; "
+               "sem `n`, o próximo da página}; imagem {caminho de um PNG ou JPG deste computador (até 50 MB), "
+               "largura}.", {
         "quadro": QUADRO,
         "itens": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "object", "properties": {
-            "tipo": {"type": "string", "enum": ["texto", "nota", "forma", "geometria", "latex", "grafico"]}},
+            "tipo": {"type": "string", "enum": ["texto", "nota", "forma", "geometria", "latex", "grafico",
+                                                "tabela", "seta", "traco", "numero", "imagem"]}},
             "required": ["tipo"]}}}, ["quadro", "itens"]),
     ferramenta("listar_formas", "Procura na biblioteca de formas do Giz Livre (vidrarias, circuitos, fluxogramas, "
                "mapas...). Devolve id, nome, grupo, seção e tamanho natural.", {
@@ -221,16 +297,18 @@ FERRAMENTAS = [
         **POSICAO, "w": {"type": "number"}, "h": {"type": "number"}, "cor": COR}, ["quadro"]),
 ]
 FERRAMENTAS += [
-    ferramenta("importar_arquivo", "Importa um PDF ou uma apresentação do PowerPoint (.pdf, .ppt, .pptx) deste "
-               "computador como páginas de slide: num quadro novo ou no fim de um quadro com páginas que esteja "
-               "fechado. PowerPoint: as páginas entram na hora (o Giz Livre usa o PowerPoint ou o LibreOffice). PDF: "
-               "o arquivo fica guardado e as páginas são desenhadas quando o professor abrir o quadro.", {
+    ferramenta("importar_arquivo", "Importa um PDF, uma apresentação do PowerPoint (.pdf, .ppt, .pptx) ou uma imagem "
+               "(.png, .jpg, .webp, .gif parado, .bmp; até 50 MB) deste computador como páginas: num quadro novo ou no "
+               "fim de um quadro com páginas que esteja fechado. PowerPoint, PNG e JPG: as páginas entram na hora (o "
+               "Giz Livre usa o PowerPoint ou o LibreOffice). PDF, WEBP, GIF e BMP: o arquivo fica guardado e vira "
+               "página quando o professor abrir o quadro. Uma imagem vira uma página, inteira, sem distorcer.", {
         "caminho": {"type": "string", "description": "caminho completo do arquivo neste computador (não vale atalho "
                                                      "nem pasta de rede)"},
         "quadro": {"type": "string", "description": "acrescentar no fim deste quadro (vazio: quadro novo)"},
         "titulo": {"type": "string", "maxLength": 200, "description": "título do quadro novo (padrão: nome do arquivo)"},
         "pasta": {"type": "string", "description": "pasta da galeria do quadro novo"},
-        "paginas": {"type": "string", "description": "só estas páginas, ex.: 1-5,8 (vazio: todas)"}}, ["caminho"]),
+        "paginas": {"type": "string", "description": "só estas páginas, ex.: 1-5,8 (vazio: todas); só para PDF e "
+                                                     "PowerPoint"}}, ["caminho"]),
     ferramenta("ver_pagina", "Mostra uma página de um quadro com páginas: a imagem importada (o slide ou a página do "
                "PDF) e a lista do que foi escrito por cima.", {
         "quadro": QUADRO, "pagina": {"type": "integer", "minimum": 1}}, ["quadro", "pagina"], leitura=True),
@@ -239,9 +317,59 @@ FERRAMENTAS += [
     ferramenta("renomear_quadro", "Muda o título de um quadro fechado, sem mexer no desenho.", {
         "quadro": QUADRO, "titulo": {"type": "string", "minLength": 1, "maxLength": 200}}, ["quadro", "titulo"]),
 ]
+# F6, leva 2 (30/11/2026): editar o que existe (nível 4) e organizar
+ID_ITEM = {"type": "string", "description": "id do item (de ler_quadro)"}
+FERRAMENTAS += [
+    ferramenta("editar_itens", "Muda itens que já existem, por id (de ler_quadro): posição (x e y do canto do item; com "
+               "`pagina`, contando do canto da página; só `pagina` leva o item para o mesmo lugar em outra página), "
+               "tamanho (largura e altura; uma só mantém a proporção), cor e texto (texto e nota). Tudo ou nada. "
+               "Nível 4. Quadro fechado: a versão de antes fica guardada e o professor volta a ela pela galeria; "
+               "quadro aberto: a mudança aparece na hora e o Ctrl+Z desfaz. Não mexe em item travado pelo professor "
+               "(cadeado) nem no fundo de página importada.", {
+        "quadro": QUADRO, "mudancas": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "object", "properties": {
+            "id": ID_ITEM, "x": {"type": "number"}, "y": {"type": "number"}, "pagina": {"type": "integer", "minimum": 1},
+            "largura": {"type": "number", "minimum": 4}, "altura": {"type": "number", "minimum": 4}, "cor": COR,
+            "texto": {"type": "string", "maxLength": 20000}}, "required": ["id"]}}}, ["quadro", "mudancas"]),
+    ferramenta("apagar_itens", "Tira itens por id (de ler_quadro). Nunca de vez: quadro fechado guarda a versão de antes "
+               "(o professor volta a ela pela galeria); quadro aberto vai para o Desfazer. Nível 4. Não tira item travado "
+               "(cadeado) nem fundo de página importada.", {
+        "quadro": QUADRO, "ids": {"type": "array", "minItems": 1, "maxItems": 500, "items": ID_ITEM}}, ["quadro", "ids"]),
+    ferramenta("mexer_paginas", "Apaga, duplica ou move uma página de um quadro com páginas; o que está nela vai junto e "
+               "os marcadores seguem. Nível 4.", {
+        "quadro": QUADRO, "acao": {"type": "string", "enum": ["apagar", "duplicar", "mover"]},
+        "pagina": {"type": "integer", "minimum": 1}, "para": {"type": "integer", "minimum": 1, "description": "mover: a nova posição"}},
+        ["quadro", "acao", "pagina"]),
+    ferramenta("mover_para_pasta", "Põe um quadro numa pasta da galeria (a pasta nasce ao receber o quadro); pasta vazia "
+               "tira da pasta.", {"quadro": QUADRO, "pasta": {"type": "string", "maxLength": 80}}, ["quadro", "pasta"]),
+    ferramenta("duplicar_quadro", "Faz uma cópia de um quadro (itens com ids novos, sem os marcadores), como quadro do "
+               "agente.", {"quadro": QUADRO, "titulo": {"type": "string", "maxLength": 200, "description": "padrão: o título + (cópia)"},
+                           "pasta": {"type": "string", "description": "padrão: a mesma pasta"}}, ["quadro"]),
+    ferramenta("esconder_itens", "Esconde itens até a aula: somem do quadro, ficam salvos e aparecem um de cada vez "
+               "com Revelar (R na apresentação), na ordem da lista. `mostrar: true` mostra de novo. Nível 4.", {
+        "quadro": QUADRO, "ids": {"type": "array", "minItems": 1, "maxItems": 500, "items": ID_ITEM},
+        "mostrar": {"type": "boolean"}}, ["quadro", "ids"]),
+    ferramenta("marcar", "Põe um marcador (fitinha) no quadro, para o professor ir direto ao ponto na aula: num ponto "
+               "(x e y, contando da página) ou, só com `pagina`, na página inteira.", {
+        "quadro": QUADRO, "nome": {"type": "string", "maxLength": 120}, **POSICAO,
+        "largura": {"type": "number", "minimum": 50, "description": "a largura da vista ao ir ao marcador"}}, ["quadro", "nome"]),
+    ferramenta("exportar_pdf", "Exporta um quadro em PDF, como o Exportar PDF do Giz Livre (sem os itens escondidos "
+               "até a aula nem as notas do professor), para Documentos, Área de Trabalho ou Downloads (e uma subpasta). "
+               "Nunca sobrescreve: se o nome existir, vira \"nome (2).pdf\". Precisa do Giz Livre aberto, que desenha o PDF.", {
+        "quadro": QUADRO, "pasta": {"type": "string", "enum": ["Documentos", "Área de Trabalho", "Downloads"]},
+        "subpasta": {"type": "string", "description": "ex.: Aulas/Física (nasce se não existir)"},
+        "nome": {"type": "string", "maxLength": 120, "description": "padrão: o título do quadro"}}, ["quadro"]),
+    ferramenta("procurar", "Procura pelo conteúdo em todos os quadros: título, textos, notas, fórmulas e nomes das formas "
+               "(sem acento e sem diferença de maiúsculas). Devolve o quadro, a página, o id do item e um trecho.", {
+        "texto": {"type": "string", "minLength": 2, "maxLength": 200}, "limite": {"type": "integer", "minimum": 1, "maximum": 100}},
+        ["texto"], leitura=True),
+]
 NOMES = {f["name"] for f in FERRAMENTAS}
 IMPORTAR_MAX = 300 * 1024 * 1024
-IMPORTAR_EXT = {".pdf": b"%PDF-", ".pptx": b"PK\x03\x04", ".ppt": bytes.fromhex("d0cf11e0")}
+IMPORTAR_EXT = {".pdf": b"%PDF-", ".pptx": b"PK\x03\x04", ".ppt": bytes.fromhex("d0cf11e0"),
+                # F4 (26/11/2026): imagens, uma por página (o servidor confere o resto da assinatura)
+                ".png": bytes.fromhex("89504e470d0a1a0a"), ".jpg": bytes.fromhex("ffd8ff"), ".jpeg": bytes.fromhex("ffd8ff"),
+                ".webp": b"RIFF", ".gif": b"GIF8", ".bmp": b"BM"}
+IMAGEM_MAX = 50 * 1024 * 1024   # o mesmo limite da janela e do servidor
 
 
 def ler_para_importar(caminho) -> tuple:
@@ -256,7 +384,7 @@ def ler_para_importar(caminho) -> tuple:
         raise Falha("caminho: use o caminho completo (ex.: C:\\Users\\...\\aula.pptx)")
     ext = os.path.splitext(c)[1].lower()
     if ext not in IMPORTAR_EXT:
-        raise Falha("caminho: só arquivos .pdf, .ppt ou .pptx")
+        raise Falha("caminho: só arquivos .pdf, .ppt, .pptx ou imagens .png, .jpg, .webp, .gif e .bmp")
     if os.path.islink(c):
         raise Falha("caminho: atalhos e links não valem; use o arquivo de verdade")
     if not os.path.isfile(c):
@@ -265,6 +393,8 @@ def ler_para_importar(caminho) -> tuple:
         tam = os.path.getsize(c)
         if tam == 0 or tam > IMPORTAR_MAX:
             raise Falha("o arquivo está vazio ou passa de 300 MB")
+        if ext not in (".pdf", ".ppt", ".pptx") and tam > IMAGEM_MAX:
+            raise Falha("a imagem passa de 50 MB")
         with open(c, "rb") as f:
             dados = f.read(IMPORTAR_MAX + 1)
     except OSError:
@@ -292,9 +422,16 @@ def executar(cli: Cliente, nome: str, a: dict) -> dict:
         arq, dados = ler_para_importar(a.get("caminho"))
         return cli.pedir("POST", "importar", consulta={"nome": arq, **{k: a.get(k) for k in ("quadro", "titulo", "pasta", "paginas")}},
                          bruto=dados, prazo=900)
+    if nome == "procurar":
+        return cli.pedir("GET", "procurar", consulta={"texto": a.get("texto"), "limite": a.get("limite")})
     q = a.get("quadro")
     if not isinstance(q, str) or not q:
         raise Falha("quadro: obrigatório (id de criar_quadro ou listar_quadros)")
+    rota = {"editar_itens": "editar", "apagar_itens": "apagar_itens", "mexer_paginas": "mexer_paginas",
+            "mover_para_pasta": "pasta", "duplicar_quadro": "duplicar", "esconder_itens": "esconder",
+            "marcar": "marcar", "exportar_pdf": "exportar_pdf"}.get(nome)
+    if rota:   # F6, leva 2: o servidor confere tudo; aqui só o quadro vai na rota
+        return cli.pedir("POST", f"quadros/{urllib.parse.quote(q, safe='')}/{rota}", {k: v for k, v in a.items() if k != "quadro"})
     if nome == "mover_para_lixeira":
         return cli.pedir("POST", f"quadros/{q}/lixeira", {})
     if nome == "renomear_quadro":
@@ -311,11 +448,20 @@ def executar(cli: Cliente, nome: str, a: dict) -> dict:
         itens = a.get("itens")
         if not isinstance(itens, list) or not 1 <= len(itens) <= 50 or not all(isinstance(i, dict) for i in itens):
             raise Falha("itens: lista com 1 a 50 itens, cada um com `tipo`")
-        tipos = set(TIPO_ITEM.values())
+        tipos = set(TIPO_ITEM.values()) | {"tabela", "seta", "traco", "numero", "imagem"}   # F6, parte 3
         for n, i in enumerate(itens, 1):
             if not isinstance(i.get("tipo"), str) or i["tipo"] not in tipos:
                 raise Falha(f"item {n}: tipo deve ser um destes: {', '.join(sorted(tipos))}")
-        return cli.pedir("POST", f"quadros/{q}/itens", {"itens": itens})
+        envio = []
+        for n, i in enumerate(itens, 1):
+            if i["tipo"] == "imagem" and "caminho" in i:   # o arquivo vai antes, para a pasta de imagens do Giz Livre
+                arq, dados = ler_para_importar(i["caminho"])
+                if os.path.splitext(arq)[1].lower() not in (".png", ".jpg", ".jpeg"):
+                    raise Falha(f"item {n}: imagem aqui é PNG ou JPG; WEBP, GIF e BMP entram por importar_arquivo")
+                r = cli.pedir("POST", "imagem", bruto=dados, prazo=120)
+                i = {**{k: v for k, v in i.items() if k != "caminho"}, "src": r["src"]}
+            envio.append(i)
+        return cli.pedir("POST", f"quadros/{q}/itens", {"itens": envio})
     if nome == "adicionar_pagina":
         return cli.pedir("POST", f"quadros/{q}/paginas", {k: v for k, v in a.items() if k != "quadro"})
     spec = {k: v for k, v in a.items() if k != "quadro"}

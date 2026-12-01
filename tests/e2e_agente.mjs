@@ -155,8 +155,9 @@ async function esperarHidratar(id, ms = 60000) {
 // =====================================================================
 try {
   etapa('1. Servidor e interruptor');
+  // o PDF exportado pelo agente (F6) vai para dentro da pasta do teste, nunca para os Documentos de verdade
   servidor = spawn('python', [join(RAIZ, 'server.py'), '--sem-janela', '--porta', String(PORTA), '--dados', DADOS],
-    { stdio: 'ignore' });
+    { stdio: 'ignore', env: { ...process.env, GIZ_EXPORTAR_BASE: join(pastaTmp, 'exportados') } });
   for (let t = 0; t < 100 && !tokenPagina; t++) {
     try { tokenPagina = await codigo(BASE, DADOS); } catch { await espera(100); }
   }
@@ -186,7 +187,10 @@ try {
     lista.map(t => t.name).join(', '));
   conferir('toda ferramenta tem descrição e esquema de entrada',
     lista.every(t => t.description?.length > 10 && t.inputSchema?.type === 'object'));
-  conferir('nenhuma ferramenta apaga nada', !lista.some(t => /apagar|excluir|remover|delete/i.test(t.name)));
+  // F6 (30/11/2026, D1 e D2 do professor): apagar_itens existe no nível 4 e nunca apaga de vez (a versão de antes fica
+  // guardada, ou o Desfazer); quadro e lixeira, nenhuma ferramenta apaga
+  conferir('nenhuma ferramenta apaga quadro nem esvazia a lixeira', !lista.some(t => /excluir|remover|delete|esvaziar|apagar_quadro/i.test(t.name))
+    && lista.filter(t => /apagar/.test(t.name)).map(t => t.name).join() === 'apagar_itens', lista.map(t => t.name).join(', '));
   const est = await ferramenta('estado_giz_livre');
   conferir('estado: versão e nível', !est.erro && est.dados.versao === VERSAO && est.dados.nivel === 2, est.erro || JSON.stringify(est.dados));
 
@@ -398,7 +402,68 @@ try {
   const volta = rest.dados?.id || rest.dados?.quadro || f2;
   conferir('a galeria restaura o quadro da lixeira, com o nome novo', rest.status === 200 && existsSync(join(DADOS, volta + '.json')) && lerArquivo(volta).title === 'F2 com nome novo', JSON.stringify(rest));
   const tools = (await rpc('tools/list', {})).result.tools.map(t => t.name);
-  conferir('não há ferramenta de esvaziar a lixeira nem de apagar de vez', tools.includes('mover_para_lixeira') && !tools.some(t => /esvaziar|apagar|excluir/.test(t)), tools.join(','));
+  // apagar_itens (F6) tira itens, nunca de vez (versão guardada ou Desfazer); quadro, nenhuma ferramenta apaga
+  conferir('não há ferramenta de esvaziar a lixeira nem de apagar quadro de vez', tools.includes('mover_para_lixeira') && !tools.some(t => /esvaziar|excluir|apagar_quadro/.test(t)), tools.join(','));
+  await pagina('/api/agentes', 'PUT', { ligado: true, nivel: 3 });
+
+  etapa('10c. F6, leva 2: editar, apagar, páginas, pasta, duplicar e procurar (nível 4)');
+  await pagina('/api/agentes', 'PUT', { ligado: true, nivel: 4 });
+  r = await ferramenta('criar_quadro', { titulo: 'F6 leva 2', formato: 's169', paginas: 2 });
+  const f6 = r.dados?.quadro;
+  r = await ferramenta('adicionar_itens', { quadro: f6, itens: [{ tipo: 'texto', texto: 'Lei de Ohm', pagina: 1, x: 100, y: 100 },
+    { tipo: 'texto', texto: 'Errado', pagina: 2, x: 100, y: 100 }] });
+  const [ohm, errado] = r.dados?.itens_criados || [];
+  r = await ferramenta('editar_itens', { quadro: f6, mudancas: [{ id: ohm, texto: 'Lei de Ohm: V = R·i', cor: '#c50f1f' }] });
+  const ohmItem = lerArquivo(f6).items.find(i => i.id === ohm);
+  conferir('editar_itens muda o texto e a cor', !r.erro && ohmItem?.text === 'Lei de Ohm: V = R·i' && ohmItem?.color === '#c50f1f', r.erro || JSON.stringify(ohmItem));
+  r = await ferramenta('apagar_itens', { quadro: f6, ids: [errado] });
+  conferir('apagar_itens tira o item, com a versão de antes guardada', !r.erro && !lerArquivo(f6).items.some(i => i.id === errado) && existsSync(join(DADOS, '.agente', 'versoes', f6)), r.erro);
+  r = await ferramenta('mexer_paginas', { quadro: f6, acao: 'duplicar', pagina: 1 });
+  conferir('mexer_paginas duplica a página', !r.erro && lerArquivo(f6).layout.count === 3, r.erro);
+  r = await ferramenta('mover_para_pasta', { quadro: f6, pasta: 'Eletricidade' });
+  conferir('mover_para_pasta', !r.erro && lerArquivo(f6).folder === 'Eletricidade', r.erro);
+  r = await ferramenta('duplicar_quadro', { quadro: f6 });
+  conferir('duplicar_quadro faz a cópia', !r.erro && existsSync(join(DADOS, r.dados.quadro + '.json')) && lerArquivo(r.dados.quadro).title.endsWith('(cópia)'), r.erro);
+  r = await ferramenta('procurar', { texto: 'lei de ohm' });
+  conferir('procurar acha pelo conteúdo', !r.erro && r.dados.achados.some(a => a.quadro === f6), r.erro);
+  await pagina('/api/agentes', 'PUT', { ligado: true, nivel: 3 });
+  r = await ferramenta('editar_itens', { quadro: f6, mudancas: [{ id: ohm, x: 5 }] });
+  conferir('no nível 3, editar_itens é recusado (D1)', !!r.erro && /nível 4/.test(r.erro), r.erro);
+
+  etapa('10d. Roteiro de ponta a ponta (F6): a IA monta uma aula de 5 páginas, corrige um erro e organiza na pasta');
+  await pagina('/api/agentes', 'PUT', { ligado: true, nivel: 4 });
+  r = await ferramenta('criar_quadro', { titulo: 'Aula de Cinemática (IA)', formato: 's169', paginas: 5 });
+  const aulaIA = r.dados?.quadro;
+  const porPagina = [
+    [{ tipo: 'texto', texto: 'Cinemática: movimento uniforme', tamanho: 48, negrito: true }, { tipo: 'numero', x: 60, y: 200 }],
+    [{ tipo: 'texto', texto: 'Velocidade média' }, { tipo: 'latex', latex: 'v_m = \\frac{\\Delta s}{\\Delta t}' }],
+    [{ tipo: 'tabela', linhas: [['t (s)', 's (m)'], ['0', '0'], ['1', '5'], ['2', '10']], cabecalho: true, largura: 400 }],
+    [{ tipo: 'texto', texto: 'Exemplo: um carro anda 100 m em 5 s. Velocidade = 25 m/s.' }],
+    [{ tipo: 'nota', texto: 'Exercícios: 1 a 5 do livro', largura: 300 }]];
+  let ok5 = !!aulaIA;
+  for (const [k, its] of porPagina.entries()) {
+    r = await ferramenta('adicionar_itens', { quadro: aulaIA, itens: its.map(i => ({ ...i, pagina: k + 1 })) });
+    ok5 &&= !r.erro;
+  }
+  conferir('a IA monta as 5 páginas (texto, número, fórmula, tabela, nota)', ok5 && lerArquivo(aulaIA).layout.count === 5 && lerArquivo(aulaIA).items.length >= 5, r.erro);
+  // corrigir um erro: a IA procura e acha a conta errada (100 m em 5 s dá 20 m/s) e corrige
+  r = await ferramenta('procurar', { texto: '25 m/s' });
+  const achadoErro = r.dados?.achados?.find(a => a.quadro === aulaIA);
+  conferir('procurar acha o erro na página 4', !!achadoErro && achadoErro.pagina === 4, JSON.stringify(r.dados || r.erro));
+  r = await ferramenta('editar_itens', { quadro: aulaIA, mudancas: [{ id: achadoErro?.id, texto: 'Exemplo: um carro anda 100 m em 5 s. Velocidade = 20 m/s.' }] });
+  conferir('editar_itens corrige o texto', !r.erro && lerArquivo(aulaIA).items.some(i => /20 m\/s/.test(i.text || '')) && !lerArquivo(aulaIA).items.some(i => /25 m\/s/.test(i.text || '')), r.erro);
+  r = await ferramenta('esconder_itens', { quadro: aulaIA, ids: [achadoErro?.id] });
+  conferir('esconder_itens: o exemplo só aparece na aula', !r.erro && lerArquivo(aulaIA).items.find(i => i.id === achadoErro?.id)?.revelar === 1, r.erro);
+  r = await ferramenta('marcar', { quadro: aulaIA, nome: 'Exercícios', pagina: 5 });
+  conferir('marcar a página de exercícios', !r.erro && lerArquivo(aulaIA).marcadores?.[0]?.pagina === 5, r.erro);
+  r = await ferramenta('mover_para_pasta', { quadro: aulaIA, pasta: 'Física 1º ano' });
+  conferir('organiza na pasta', !r.erro && lerArquivo(aulaIA).folder === 'Física 1º ano', r.erro);
+  const img = join(pastaTmp, 'grafico-sintetico.png');
+  writeFileSync(img, Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000' +
+    '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex'));
+  r = await ferramenta('adicionar_itens', { quadro: aulaIA, itens: [{ tipo: 'imagem', caminho: img, pagina: 3, x: 600, y: 100, largura: 200 }] });
+  conferir('imagem de um arquivo do computador entra na página 3', !r.erro && lerArquivo(aulaIA).items.some(i => i.type === 'image' && /^\/assets\//.test(i.src) && i.w === 200), r.erro);
+  conferir('a versão de antes de cada mudança ficou guardada (D2)', existsSync(join(DADOS, '.agente', 'versoes', aulaIA)));
   await pagina('/api/agentes', 'PUT', { ligado: true, nivel: 3 });
 
   etapa('11. Desligar no meio da conversa');

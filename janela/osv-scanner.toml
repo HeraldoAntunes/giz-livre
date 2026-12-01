@@ -23,3 +23,7 @@ reason = "Sem manutenção, sem falha conhecida; só no Linux (D-Bus do tauri-pl
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0372"   # zvariant_derive sem manutenção
 reason = "Sem manutenção, sem falha conhecida; macro de compilação do zvariant, só no Linux."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"   # chrono sem manutenção (25/11/2026): no Cargo.lock só pelas features fracas do serde_with
+reason = "Sem manutenção, sem falha conhecida; não é compilado em nenhum alvo: está no Cargo.lock só porque o serde_with 3 cita chrono_0_4?/std e chrono_0_4?/alloc, e ninguém liga a feature chrono_0_4 (cargo tree -i chrono --target all --all-features -e all não acha nada)."

@@ -11,6 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria } from './temporario.mjs';
+import { literalJs } from './literal_js.mjs';
 
 const RAIZ = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EDGE = ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
@@ -33,7 +34,7 @@ const ate = async (e, ms = 15000) => { const fim = Date.now() + ms; while (Date.
 const tecla = async (key, code, vk, modifiers = 0) => { await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers }); };
 const mouse = (type, x, y, modifiers = 0) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, modifiers });
-const clicar = sel => avaliar(`document.querySelector(${JSON.stringify(sel)}).click()`);
+const clicar = sel => avaliar(`document.querySelector(${literalJs(sel)}).click()`);
 
 try {
   const { mkdirSync } = await import('node:fs'); mkdirSync(DADOS, { recursive: true });
@@ -85,7 +86,7 @@ try {
   // P61 C) Ctrl+V cola onde a caneta tocou por último (texto e imagem); se o ponto saiu da tela, no centro
   await avaliar('document.activeElement?.blur()');
   const colar = (tipo) => avaliar(`(async () => { const dt = new DataTransfer();
-    if (${JSON.stringify(tipo)} === 'texto') dt.setData('text/plain', 'Equilíbrio');
+    if (${literalJs(tipo)} === 'texto') dt.setData('text/plain', 'Equilíbrio');
     else { const b = await (await fetch('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP8z8BAEmAiTfmohlENVNMAAEq8AR/Cv3C0AAAAAElFTkSuQmCC')).blob(); dt.items.add(new File([b], 'f.png', { type: 'image/png' })); }
     document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true })); })()`);
   await mouse('mousePressed', 400, 300); await mouse('mouseReleased', 400, 300); await espera(200);
@@ -106,9 +107,9 @@ try {
 
   // P61 A) esconder até a aula: o texto colado some e o botão Revelar (1) aparece
   const idEsc = tx?.id;
-  await avaliar(`(() => { const s = window.__lousa.sel; s.clear(); s.add(${JSON.stringify(idEsc)}); })()`);
+  await avaliar(`(() => { const s = window.__lousa.sel; s.clear(); s.add(${literalJs(idEsc)}); })()`);
   await clicar('#selbar [data-sel="esconder"]'); await espera(200);
-  const esc = await avaliar(`(() => { const it = window.__lousa.S.items.find(i => i.id === ${JSON.stringify(idEsc)}), b = document.getElementById('tRevelar');
+  const esc = await avaliar(`(() => { const it = window.__lousa.S.items.find(i => i.id === ${literalJs(idEsc)}), b = document.getElementById('tRevelar');
     return { revelar: it?.revelar, botao: !b.hidden && b.textContent.trim(), sel: window.__lousa.sel.size }; })()`);
   conferir('escondido até a aula, com o botão Revelar (1)', esc.revelar === 1 && esc.botao === 'Revelar (1)' && esc.sel === 0, JSON.stringify(esc));
 
@@ -150,7 +151,7 @@ try {
   for (const [id, k] of [['ppSetas', 'arrow'], ['ppFormas', 'rect'], ['ppCotas', 'cota']]) {
     await avaliar(`document.getElementById('pop').hidden = true`);
     await clicar('#' + id); await espera(200);
-    const st = await avaliar(`(() => { const b = document.getElementById(${JSON.stringify(id)}); return { vis: b.offsetWidth > 0, ativo: b.classList.contains('active'), k: b.dataset.k }; })()`);
+    const st = await avaliar(`(() => { const b = document.getElementById(${literalJs(id)}); return { vis: b.offsetWidth > 0, ativo: b.classList.contains('active'), k: b.dataset.k }; })()`);
     conferir(`botão ${id} à vista e ativa ${k}`, st.vis && st.ativo && st.k === k, JSON.stringify(st));
   }
   // a cota desenhada vira forma com as chamadas
@@ -177,31 +178,32 @@ try {
   conferir('Revelar (1) na mini-bandeja', await avaliar(`(() => { const b = document.getElementById('ppRevelar'); return !b.hidden && b.offsetWidth > 0 && b.textContent.trim() === 'Revelar (1)'; })()`));
   await avaliar('document.activeElement?.blur()');
   // o R revela o escondido que está na tela (provas da 1.17.0, D2): a vista volta para o texto escondido
-  await avaliar(`(() => { const S = window.__lousa.S, it = S.items.find(i => i.id === ${JSON.stringify(idEsc)}), c = document.getElementById('cv'), z = S.view.zoom;
+  await avaliar(`(() => { const S = window.__lousa.S, it = S.items.find(i => i.id === ${literalJs(idEsc)}), c = document.getElementById('cv'), z = S.view.zoom;
     S.view = { zoom: z, x: c.clientWidth / 2 - it.x * z, y: c.clientHeight / 2 - it.y * z }; })()`); await espera(200);
   await tecla('r', 'KeyR', 82); await espera(200);
-  const rev = await avaliar(`(() => { const it = window.__lousa.S.items.find(i => i.id === ${JSON.stringify(idEsc)}); return { campo: it && 'revelar' in it, botao: document.getElementById('ppRevelar').hidden }; })()`);
+  const rev = await avaliar(`(() => { const it = window.__lousa.S.items.find(i => i.id === ${literalJs(idEsc)}); return { campo: it && 'revelar' in it, botao: document.getElementById('ppRevelar').hidden }; })()`);
   conferir('a tecla R revela, e o botão some quando não há mais nada', rev.campo === false && rev.botao === true, JSON.stringify(rev));
   // P61 B) roteiro de paradas: fora da apresentação, ◀ ▶ na barra de zoom vão de imagem em imagem; uma escondida
   // até a aula é revelada ao chegar nela
   await tecla('Escape', 'Escape', 27); await espera(700);
-  await avaliar(`(() => { const s = window.__lousa.sel; s.clear(); s.add(${JSON.stringify(ic?.id)}); })()`);
+  await avaliar(`(() => { const s = window.__lousa.sel; s.clear(); s.add(${literalJs(ic?.id)}); })()`);
   await clicar('#selbar [data-sel="esconder"]'); await espera(200);
   const nPar = await avaliar(`window.__lousa.S.items.filter(i => i.type === 'image' && !i.locked && i.camada !== 'rascunho').length`);
   conferir('barra de zoom mostra o roteiro', await avaliar(`(() => { const b = document.getElementById('zParadas'); return !b.hidden && b.offsetWidth > 0; })()`));
   let chegou = false;
   for (let k = 0; k < nPar && !chegou; k++) {
     await clicar('#zParProx'); await espera(500);
-    const it = await avaliar(`window.__lousa.S.items.find(i => i.id === ${JSON.stringify(ic?.id)})`);
+    const it = await avaliar(`window.__lousa.S.items.find(i => i.id === ${literalJs(ic?.id)})`);
     if (it && !('revelar' in it)) {
-      const meio = await avaliar(`(() => { const v = window.__lousa.S.view, it = window.__lousa.S.items.find(i => i.id === ${JSON.stringify(ic?.id)}), c = document.getElementById('cv');
+      const meio = await avaliar(`(() => { const v = window.__lousa.S.view, it = window.__lousa.S.items.find(i => i.id === ${literalJs(ic?.id)}), c = document.getElementById('cv');
         return { dx: Math.abs((it.x + it.w / 2) * v.zoom + v.x - c.clientWidth / 2), dy: Math.abs((it.y + it.h / 2) * v.zoom + v.y - c.clientHeight / 2) }; })()`);
       chegou = meio.dx < 3 && meio.dy < 3;
       conferir('a parada escondida é revelada ao chegar, com a vista nela', chegou, JSON.stringify(meio));
     }
   }
   if (!chegou) conferir('a parada escondida é revelada ao chegar', false, `${nPar} paradas percorridas`);
-  conferir('rótulo "Parada n de m"', /^Parada \d+ de \d+$/.test(await avaliar(`document.getElementById('zParLbl').textContent`)));
+  conferir('rótulo "Imagem n de m" (D14)', /^Imagem \d+ de \d+$/.test(await avaliar(`document.getElementById('zParLbl').textContent`)),
+    await avaliar(`document.getElementById('zParLbl').textContent`));
   conferir('nenhum erro na página', erros.length === 0, erros.slice(0, 3).join(' | '));
 } catch (e) { falhas++; console.log('  ✗ parou: ' + e.message); }
 finally {

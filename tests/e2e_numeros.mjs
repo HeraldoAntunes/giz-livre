@@ -188,6 +188,44 @@ try {
   await clicarPop('[data-k="numero"]'); await espera(400);
   conferir('menu Ferramentas → Números, com a ferramenta ativa, abre o estilo (não desliga)', (await pop()).includes('Formato') && await avaliar(`document.querySelector('[data-a="recomecar"]') !== null`), await pop());
   await tecla('Escape', 'Escape', 27);
+  // D13 (26/11/2026): o próximo segue os carimbos que estão na página; desfazer, apagar e refazer mudam o próximo junto
+  console.log('D13: desfazer, refazer e apagar mudam o próximo número');
+  await criar('f13', { title: 'Números e o desfazer', layout: L(1), items: [] });
+  await abrir('f13');
+  await tecla('v', 'KeyV', 86); await espera(150); await tecla('u', 'KeyU', 85); await espera(200);
+  const nums = async () => (await carimbos()).map(c => c.n).join();
+  for (let k = 0; k < 5; k++) await tocar(150 + k * 130, 200);
+  conferir('cinco toques: 1 a 5', (await nums()) === '1,2,3,4,5', await nums());
+  await tecla('z', 'KeyZ', 90, 2); await espera(300);
+  await tocar(150, 400);
+  conferir('errou o 5, Ctrl+Z, e o próximo é 5 de novo', (await nums()) === '1,2,3,4,5', await nums());
+  await tecla('z', 'KeyZ', 90, 2); await espera(300); await tecla('y', 'KeyY', 89, 2); await espera(300);
+  await tocar(280, 400);
+  conferir('Ctrl+Z e Ctrl+Y: o refeito volta a contar, e o próximo é 6', (await nums()) === '1,2,3,4,5,6', await nums());
+  await tecla('z', 'KeyZ', 90, 2); await espera(300); await tecla('z', 'KeyZ', 90, 2); await espera(300);
+  await tocar(410, 400);
+  conferir('dois Ctrl+Z (o 6 e o 5): o próximo é 5', (await nums()) === '1,2,3,4,5', await nums());
+  // apagar o maior pela seleção (tecla Delete)
+  await tecla('v', 'KeyV', 86); await espera(150);
+  await avaliar(`(() => { const L = window.__lousa, c = L.S.items.find(i => i.carimbo?.n === 5); L.sel.clear(); L.sel.add(c.id); })()`);
+  await tecla('Delete', 'Delete', 46); await espera(300);
+  await tecla('u', 'KeyU', 85); await espera(200);
+  await tocar(540, 400);
+  conferir('apagou o 5: o próximo é 5', (await nums()) === '1,2,3,4,5', await nums());
+  // o painel mostra o próximo certo depois de desfazer
+  await tecla('z', 'KeyZ', 90, 2); await espera(300);
+  await avaliar(`document.querySelector('#teachbar [data-k="numero"]').click()`); await espera(300);
+  conferir('depois do Ctrl+Z, o painel diz "Próximo: 5"', (await pop()).includes('Próximo: 5'), await pop());
+  // Recomeçar continua mandando: os que já estavam ficam fora da conta, mesmo com o desfazer
+  await clicarPop('[data-a="recomecar"]'); await espera(300);
+  await tocar(150, 600);
+  conferir('Recomeçar: o próximo é 1', (await nums()) === '1,2,3,4,1', await nums());
+  await tecla('z', 'KeyZ', 90, 2); await espera(300);
+  await tocar(280, 600);
+  conferir('Recomeçar, Ctrl+Z no 1 novo: o próximo é 1 de novo (não 5)', (await nums()) === '1,2,3,4,1', await nums());
+  await tocar(410, 600);
+  conferir('e a sequência nova segue (2)', (await nums()) === '1,2,3,4,1,2', await nums());
+
   conferir('nenhum erro na página', !erros.length, erros.join(' | '));
 } catch (e) {
   falhas++; console.log('  ✗ parou:', e.message);

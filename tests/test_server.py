@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -238,9 +239,15 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(self.request("/api/thumbs/" + bid, "PUT", {"thumb": "data:image/png;base64,AA=="})[0], 400)
                 self.assertEqual(self.request("/api/folder/" + bid, "PUT", {"folder": "x"})[0], 400)
         for rota in ["/thumbs/..%2Fserver.png", "/thumbs/nul.png", "/assets/../server.py", "/assets/..%2Fserver.py",
-                     "/api/lixeira/..%2Fx_20260101-000000.png", "/../server.py", "/%2E%2E/server.py"]:
+                     "/api/lixeira/..%2Fx_20260101-000000.png", "/../server.py", "/%2E%2E/server.py",
+                     "/thumbs/con.png", "/thumbs/C:%5Cfora.png", "/api/lixeira/con.png",
+                     "/api/pdf-pendente/..%2F..%2Fserver", "/api/pdf-pendente/" + "a" * 40 + "%2F..%2Fx",
+                     "/api/pdf-pendente/C:%5Cfora"]:
             with self.subTest(rota=rota):
                 self.assertEqual(self.request(rota)[0], 404)
+        for rota in ["/api/pdf-pendente/..%2F..%2Fserver.py", "/api/pdf-pendente/C:%5Cfora"]:   # apagar: nunca
+            with self.subTest(apagar=rota):
+                self.assertEqual(self.request(rota, "DELETE"), (200, {"apagado": False}))
         # arquivos da página: a biblioteca padrão descarta o pedaço com ".." ou "\" e cai na própria pasta app/
         porta = int(self.base.rsplit(":", 1)[1])
         for rota in ["/..%5Cserver.py", "/js%5C..%5C..%5Cserver.py", "/C:%5Cwindows%5Cwin.ini", "/C:/windows/win.ini"]:
@@ -259,6 +266,18 @@ class ApiTests(unittest.TestCase):
         self.assertEqual({p.name for p in dados.iterdir()}, antes)   # nada gravado nem movido
         for fora in ["server.json", "server.png", "fora.json", "y.json"]:   # nem ao lado da pasta de dados
             self.assertFalse((dados.parent / fora).exists(), fora)
+
+    def test_restaurar_nome_reservado_volta_com_outro_id(self):
+        # um "con_..." só chega à lixeira posto à mão; restaurar não grava "con.json" (dispositivo no Windows 10)
+        lixeira = Path(self.temp.name) / "lixeira"
+        lixeira.mkdir(exist_ok=True)
+        (lixeira / "con_20261125-101010.json").write_text('{"title": "Reservado", "items": []}', encoding="utf-8")
+        code, r = self.request("/api/lixeira/restaurar", "POST", {"nome": "con_20261125-101010"})
+        self.assertEqual(code, 200, r)
+        self.assertTrue(r["renomeado"])
+        self.assertRegex(r["id"], r"^con-[0-9a-f]{8}\Z")
+        self.assertTrue((Path(self.temp.name) / f"{r['id']}.json").is_file())
+        self.request("/api/boards/" + r["id"], "DELETE")
 
     def test_corrupt_existing_file_is_not_overwritten(self):
         path = Path(self.temp.name) / "corrupt.json"
@@ -381,9 +400,11 @@ class AgenteTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
+        # F6, parte 5: o PDF exportado vai para dentro da pasta do teste, nunca para os Documentos de verdade
         cls.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sem-janela",
                                      "--porta", str(cls.port), "--dados", cls.temp.name],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    env={**os.environ, "GIZ_EXPORTAR_BASE": str(Path(cls.temp.name) / "exportados")})
         for _ in range(100):
             try:
                 cls.token = json.loads((Path(cls.temp.name) / ".agente" / "conexao.json").read_text(encoding="utf-8"))["token"]
@@ -532,9 +553,343 @@ class AgenteTests(unittest.TestCase):
         self.assertIn("nível 3", r["erro"])
         self.ligar(3)
         self.assertEqual(self.itens("prof", {"tipo": "texto", "texto": "Oi"})[0], 200)
-        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4})[0], 400)   # nível 4 escondido
-        (self.dados / ".agente" / "ligado").write_text("4", encoding="ascii")   # gravado por versão anterior
-        self.assertEqual(self.agente("estado")[1]["nivel"], 3)
+        # F6 (30/11/2026): o nível 4 existe (editar, apagar e trabalhar no quadro aberto); um 5 continua inválido
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4})[0], 200)
+        self.assertEqual(self.agente("estado")[1]["nivel"], 4)
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 5})[0], 400)
+
+    # ---- F6, parte 6 (30/11/2026): o agente no quadro aberto ----
+    def pagina_ouvindo(self, responder, janela="janelaTeste"):
+        """Faz o papel da página: pergunta na fila uma vez e responde com `responder(comando)`. Devolve a thread e a
+        lista onde o comando recebido fica guardado."""
+        recebidos = []
+
+        def rodar():
+            code, r = self.pagina("/api/agente-vivo/fila", "POST", {"janela": janela})
+            cmd = r.get("comando") if isinstance(r, dict) else None
+            if not cmd:
+                return
+            recebidos.append(cmd)
+            self.pagina("/api/agente-vivo/resposta", "POST", {"janela": janela, "id": cmd["id"], **responder(cmd)})
+        t = threading.Thread(target=rodar, daemon=True)
+        t.start()
+        for _ in range(50):   # a fila marca a janela como ouvindo assim que ela pergunta
+            time.sleep(0.05)
+        return t, recebidos
+
+    def test_quadro_aberto_no_nivel_4_vai_para_a_janela(self):
+        self.ligar(4)
+        bid = self.novo_quadro()
+        antes = self.ler_arquivo(bid)
+        self.ping(bid)
+        # sem a página ouvindo (versão antiga da página): recusa clara
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Oi"})
+        self.assertEqual(code, 409)
+        self.assertIn("versão antiga da página", r["erro"])
+        # a página ouvindo: recebe a diferença, aplica (aqui, só responde) e o agente recebe a revisão dela
+        t, recebidos = self.pagina_ouvindo(lambda c: {"ok": True, "revisao": 7})
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Equação da reta"})
+        t.join(5)
+        self.assertEqual(code, 200, r)
+        self.assertTrue(r.get("ao_vivo"))
+        self.assertEqual(r["revisao"], 7)
+        [cmd] = recebidos
+        self.assertEqual(cmd["quadro"], bid)
+        m = cmd["mudanca"]
+        self.assertEqual((len(m["novos"]), m["mudados"], m["tirados"]), (1, [], []))
+        self.assertEqual(m["novos"][0]["text"], "Equação da reta")
+        self.assertEqual(self.ler_arquivo(bid)["items"], antes["items"])   # o servidor não gravou: quem grava é a página
+        # a página recusa (o professor apresentando, desenhando ou com a IA pausada): o agente recebe o motivo
+        t, _ = self.pagina_ouvindo(lambda c: {"ok": False, "erro": "o professor está apresentando"})
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Outro"})
+        t.join(5)
+        self.assertEqual(code, 409)
+        self.assertIn("apresentando", r["erro"])
+        # no nível 3, quadro aberto continua recusado, e a mensagem cita o nível 4
+        self.ligar(3)
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Oi"})
+        self.assertEqual(code, 409)
+        self.assertIn("nível 4", r["erro"])
+        # só no nível 1 (só ler) a fila da página responde na hora que não há nada para ela; do 2 em diante ela espera
+        # comandos, como o PDF da parte 5
+        self.ligar(1)
+        self.assertEqual(self.pagina("/api/agente-vivo/fila", "POST", {"janela": "janelaTeste"}), (200, {"desligado": True}))
+        self.ping(None)
+
+    def test_fila_e_resposta_conferem_o_pedido(self):
+        self.ligar(4)
+        for corpo in [{}, {"janela": "../x"}, {"janela": 7}]:
+            with self.subTest(corpo=corpo):
+                self.assertEqual(self.pagina("/api/agente-vivo/fila", "POST", corpo)[0], 400)
+        for cid in ["", "zz", "a" * 17, None]:
+            with self.subTest(id=cid):
+                self.assertEqual(self.pagina("/api/agente-vivo/resposta", "POST", {"janela": "j1", "id": cid, "ok": True})[0], 400)
+        # a fila não aceita o token de agente nem pedido sem o token da página
+        self.assertEqual(self.http("/api/agente-vivo/fila", "POST", {"janela": "j1"}, {"X-Agente": self.token_agente()})[0], 403)
+
+    # ---- F6, leva 2 (30/11/2026): editar, apagar, páginas, versões (D2) e organizar ----
+    def quadro_de_aula(self):
+        self.ligar(4)
+        bid = self.novo_quadro(formato="s169", paginas=3, pasta="Física")
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Velocidade média", "pagina": 1, "x": 100, "y": 100},
+                             {"tipo": "nota", "texto": "Lembrar das unidades", "pagina": 2, "x": 100, "y": 100, "largura": 200},
+                             {"tipo": "texto", "texto": "Aceleração", "pagina": 3, "x": 100, "y": 100})
+        self.assertEqual(code, 200, r)
+        return bid, r["itens_criados"]
+
+    def agente_post(self, bid, rota, corpo):
+        return self.agente(f"quadros/{bid}/{rota}", "POST", corpo)
+
+    def test_editar_itens(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        passo = 720 + 48
+        nota0 = {i["id"]: i for i in self.ler_arquivo(bid)["items"]}[n2]
+        code, r = self.agente_post(bid, "editar", {"mudancas": [
+            {"id": t1, "pagina": 2, "x": 300, "y": 40, "cor": "#C50F1F"},
+            {"id": n2, "largura": 400},
+            {"id": t3, "texto": "Aceleração média"}]})
+        self.assertEqual(code, 200, r)
+        b = {i["id"]: i for i in self.ler_arquivo(bid)["items"]}
+        self.assertAlmostEqual(b[t1]["x"], 300); self.assertAlmostEqual(b[t1]["y"], passo + 40)
+        self.assertEqual(b[t1]["color"], "#c50f1f")
+        self.assertAlmostEqual(b[n2]["w"], 400)   # só a largura: a altura acompanha (a mesma proporção)
+        self.assertAlmostEqual(b[n2]["h"] / b[n2]["w"], nota0["h"] / nota0["w"])
+        self.assertEqual(b[t3]["text"], "Aceleração média")
+        # só a página: o mesmo lugar, na outra página
+        self.assertEqual(self.agente_post(bid, "editar", {"mudancas": [{"id": t3, "pagina": 1}]})[0], 200)
+        self.assertAlmostEqual({i["id"]: i for i in self.ler_arquivo(bid)["items"]}[t3]["y"], 100)
+        # recusas: tudo ou nada
+        antes = self.ler_arquivo(bid)["items"]
+        for corpo, msg in [({"mudancas": [{"id": t1, "x": 10}, {"id": "naoexiste", "x": 1}]}, "não existe"),
+                           ({"mudancas": [{"id": t1, "cor": "vermelho"}]}, "#rrggbb"),
+                           ({"mudancas": [{"id": n2, "zoom": 2}]}, "use x, y"),
+                           ({"mudancas": []}, "mudancas"),
+                           ({"mudancas": [{"id": t1, "x": 1e9}]}, "entre")]:
+            with self.subTest(msg=msg):
+                code, r = self.agente_post(bid, "editar", corpo)
+                self.assertIn(code, (400, 404))
+                self.assertIn(msg, r["erro"])
+        self.assertEqual(self.ler_arquivo(bid)["items"], antes)
+        # o que o professor travou (cadeado) e o fundo de página importada ficam de fora
+        b = self.ler_arquivo(bid)
+        b["items"][0]["travado"] = True
+        b["items"].append({"id": "fundo1", "type": "image", "locked": True, "src": "/assets/" + "a" * 40 + ".png", "x": 0, "y": 0, "w": 1280, "h": 720})
+        (self.dados / f"{bid}.json").write_text(json.dumps(b), encoding="utf-8")
+        for mid, msg in [(b["items"][0]["id"], "travado"), ("fundo1", "fundo de uma página")]:
+            with self.subTest(item=mid):
+                code, r = self.agente_post(bid, "editar", {"mudancas": [{"id": mid, "x": 5}]})
+                self.assertEqual(code, 400)
+                self.assertIn(msg, r["erro"])
+        # no nível 3, editar não vale (D1)
+        self.ligar(3)
+        code, r = self.agente_post(bid, "editar", {"mudancas": [{"id": n2, "x": 5}]})
+        self.assertEqual(code, 403)
+        self.assertIn("nível 4", r["erro"])
+
+    def test_apagar_itens_e_versoes(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        code, r = self.agente_post(bid, "apagar_itens", {"ids": [t1, "naoexiste"]})
+        self.assertEqual(code, 404)
+        self.assertEqual(len(self.ler_arquivo(bid)["items"]), 3)   # nada saiu
+        code, r = self.agente_post(bid, "apagar_itens", {"ids": [t1, n2]})
+        self.assertEqual((code, r.get("itens_apagados")), (200, 2), r)
+        self.assertEqual([i["id"] for i in self.ler_arquivo(bid)["items"]], [t3])
+        # D2: as versões de antes estão guardadas e a galeria vê
+        code, vs = self.pagina(f"/api/versoes-ia/{bid}")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(vs), 2)   # antes dos itens e antes de apagar
+        self.assertEqual(vs[0]["itens"], 3)   # a mais nova: logo antes de apagar
+        self.assertEqual(self.pagina("/api/boards")[1][0].get("versoes_ia") if self.pagina("/api/boards")[1][0]["id"] == bid else
+                         next(b for b in self.pagina("/api/boards")[1] if b["id"] == bid).get("versoes_ia"), len(vs))
+        # voltar à versão de antes de apagar: os 3 voltam; o estado de agora vira versão também
+        code, r = self.pagina(f"/api/versoes-ia/{bid}", "POST", {"nome": vs[0]["nome"]})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(len(self.ler_arquivo(bid)["items"]), 3)
+        self.assertEqual(len(self.pagina(f"/api/versoes-ia/{bid}")[1]), len(vs) + 1)
+        for nome in ["../x", "123", None, "1" * 13 + ".json"]:
+            with self.subTest(nome=nome):
+                self.assertIn(self.pagina(f"/api/versoes-ia/{bid}", "POST", {"nome": nome})[0], (400, 404))
+        # quadro aberto: não volta (feche primeiro)
+        self.ping(bid)
+        self.assertEqual(self.pagina(f"/api/versoes-ia/{bid}", "POST", {"nome": vs[0]["nome"]})[0], 409)
+        self.ping(None)
+        self.assertEqual(self.pagina("/api/versoes-ia/..%2Fx")[0], 400)
+
+    def test_versoes_guardam_so_as_20_mais_novas(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        for k in range(23):
+            self.assertEqual(self.agente_post(bid, "editar", {"mudancas": [{"id": t1, "x": 100 + k}]})[0], 200)
+        self.assertEqual(len(self.pagina(f"/api/versoes-ia/{bid}")[1]), 20)
+
+    def test_mexer_paginas_e_marcadores_seguem(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        passo = 720 + 48
+        b = self.ler_arquivo(bid)
+        b["marcadores"] = [{"id": "m3", "nome": "Página 3", "cx": 640, "cy": 2 * passo + 100, "w": 800, "pagina": 3}]
+        (self.dados / f"{bid}.json").write_text(json.dumps(b), encoding="utf-8")
+        pg = lambda: {i.get("text"): int((i["y"] + 1) // passo) + 1 for i in self.ler_arquivo(bid)["items"] if i.get("type") in ("text", "note")}
+        # duplicar a página 1: a cópia na 2, o resto desce
+        code, r = self.agente_post(bid, "mexer_paginas", {"acao": "duplicar", "pagina": 1})
+        self.assertEqual((code, r["paginas"]), (200, 4), r)
+        itens = self.ler_arquivo(bid)["items"]
+        copias = [i for i in itens if i.get("text") == "Velocidade média"]
+        self.assertEqual(len(copias), 2)
+        self.assertEqual(len({i["id"] for i in itens}), len(itens))   # ids novos
+        self.assertEqual(pg()["Aceleração"], 4)
+        self.assertEqual(self.ler_arquivo(bid)["marcadores"][0]["pagina"], 4)
+        # mover a 4 (Aceleração) para a 1
+        self.assertEqual(self.agente_post(bid, "mexer_paginas", {"acao": "mover", "pagina": 4, "para": 1})[0], 200)
+        self.assertEqual(pg()["Aceleração"], 1)
+        self.assertEqual(self.ler_arquivo(bid)["marcadores"][0]["pagina"], 1)
+        # apagar a 1: a Aceleração e o marcador dela saem; o resto sobe
+        code, r = self.agente_post(bid, "mexer_paginas", {"acao": "apagar", "pagina": 1})
+        self.assertEqual((code, r["paginas"]), (200, 3), r)
+        self.assertNotIn("Aceleração", pg())
+        self.assertNotIn("marcadores", self.ler_arquivo(bid))
+        for corpo in [{"acao": "pular", "pagina": 1}, {"acao": "apagar", "pagina": 9}, {"acao": "mover", "pagina": 1}]:
+            with self.subTest(corpo=corpo):
+                self.assertEqual(self.agente_post(bid, "mexer_paginas", corpo)[0], 400)
+
+    def test_organizar_pasta_duplicar_e_procurar(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        self.ligar(2)   # organizar vale no nível 2, nos quadros do agente
+        code, r = self.agente_post(bid, "pasta", {"pasta": "Cinemática"})
+        self.assertEqual((code, r.get("pasta")), (200, "Cinemática"), r)
+        self.assertEqual(self.ler_arquivo(bid)["folder"], "Cinemática")
+        self.assertEqual(self.agente_post(bid, "pasta", {"pasta": ""})[1]["pasta"], "")
+        self.assertNotIn("folder", self.ler_arquivo(bid))
+        code, r = self.agente_post(bid, "duplicar", {})
+        self.assertEqual(code, 200, r)
+        id_copia = r["quadro"]
+        copia = self.ler_arquivo(id_copia)
+        self.assertTrue(copia["title"].endswith("(cópia)"))
+        self.assertEqual(copia["criado_por"], "agente")
+        self.assertFalse({i["id"] for i in copia["items"]} & {t1, n2, t3})
+        self.assertEqual(len(copia["items"]), 3)
+        code, r = self.agente("procurar?texto=aceleracao")   # sem acento acha "Aceleração"
+        self.assertEqual(code, 200, r)
+        self.assertLessEqual({bid, id_copia}, {a["quadro"] for a in r["achados"]})   # o quadro e a cópia dele (outros testes também têm)
+        self.assertTrue(any(a["quadro"] == bid and a["pagina"] == 3 and "Aceleração" in a["trecho"] for a in r["achados"]), r)
+        self.assertEqual(self.agente("procurar?texto=a")[0], 400)
+
+    # ---- F6, leva 3 (30/11/2026): tipos novos, esconder, marcar e exportar PDF ----
+    def cru(self, caminho, dados, cabecalho):
+        req = urllib.request.Request(self.base + caminho, data=dados, method="POST", headers={**cabecalho, "Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read() or b"{}")
+
+    def test_tipos_novos_de_item(self):
+        self.ligar(2)
+        bid = self.novo_quadro(formato="s169", paginas=2)
+        passo = 720 + 48
+        code, r = self.itens(bid, {"tipo": "tabela", "linhas": [["Grandeza", "Símbolo", "Unidade"], ["Força", "F", "N"]],
+                                   "cabecalho": True, "pagina": 1, "x": 100, "y": 100, "largura": 600})
+        self.assertEqual(code, 200, r)
+        tab = [i for i in self.ler_arquivo(bid)["items"] if i["id"] in r["itens_criados"]]
+        self.assertEqual(len({i["grp"] for i in tab}), 1)   # tudo agrupado
+        self.assertEqual(sum(1 for i in tab if i["type"] == "shape" and i["kind"] == "rect"), 1)
+        self.assertEqual(sum(1 for i in tab if i["type"] == "shape" and i["kind"] == "line"), 1 + 2)   # 1 horizontal, 2 verticais
+        textos = [i for i in tab if i["type"] == "text"]
+        self.assertEqual([t["text"] for t in textos], ["Grandeza", "Símbolo", "Unidade", "Força", "F", "N"])
+        self.assertTrue(all(t.get("b") for t in textos[:3]) and not any(t.get("b") for t in textos[3:]))
+        # seta ligando dois itens: sai da borda de um e chega na borda do outro
+        code, r = self.itens(bid, {"tipo": "texto", "texto": "Causa", "pagina": 2, "x": 100, "y": 100, "largura": 200},
+                             {"tipo": "texto", "texto": "Efeito", "pagina": 2, "x": 700, "y": 100, "largura": 200})
+        a, b = r["itens_criados"]
+        code, r = self.itens(bid, {"tipo": "seta", "de": a, "para": b})
+        self.assertEqual(code, 200, r)
+        seta = next(i for i in self.ler_arquivo(bid)["items"] if i["id"] == r["itens_criados"][0])
+        self.assertEqual((seta["type"], seta["kind"]), ("shape", "arrow"))
+        self.assertGreaterEqual(seta["x1"], 300); self.assertLessEqual(seta["x2"], 700)
+        self.assertEqual(self.itens(bid, {"tipo": "seta", "de": a, "para": "naoexiste"})[0], 404)
+        # traço livre, contando da página 2
+        code, r = self.itens(bid, {"tipo": "traco", "pagina": 2, "pontos": [[10, 10], [50, 60], [90, 10]], "cor": "#107c10"})
+        tr = next(i for i in self.ler_arquivo(bid)["items"] if i["id"] == r["itens_criados"][0])
+        self.assertEqual((tr["type"], tr["pts"][:3]), ("stroke", [10, passo + 10, 0.5]))
+        # números: o próximo da página (regra do D13), letras contam à parte, n escolhido vale
+        code, r = self.itens(bid, {"tipo": "numero", "pagina": 1, "x": 50, "y": 50}, {"tipo": "numero", "pagina": 1, "x": 100, "y": 50},
+                             {"tipo": "numero", "pagina": 1, "x": 150, "y": 50, "letras": True}, {"tipo": "numero", "pagina": 1, "x": 200, "y": 50, "n": 7, "tamanho": "GG"})
+        self.assertEqual(code, 200, r)
+        nums = [i for i in self.ler_arquivo(bid)["items"] if i.get("gera") == "numero"]
+        self.assertEqual([(i["carimbo"]["n"], i["carimbo"]["letras"]) for i in nums], [(1, False), (2, False), (1, True), (7, False)])
+        self.assertEqual((nums[3]["w"], nums[3]["x"] + nums[3]["w"] / 2), (92, 200))   # GG, centrado no x pedido
+        code, r = self.itens(bid, {"tipo": "numero", "pagina": 1, "x": 1, "y": 1})
+        self.assertEqual(next(i for i in self.ler_arquivo(bid)["items"] if i["id"] == r["itens_criados"][0])["carimbo"]["n"], 8)
+        self.assertEqual(self.itens(bid, {"tipo": "numero", "tamanho": "XL"})[0], 400)
+        # imagem: o arquivo vai antes (rota imagem) e o item usa o endereço devolvido
+        png = ImportarAgenteTests.PNG[:16] + (40).to_bytes(4, "big") + (20).to_bytes(4, "big") + ImportarAgenteTests.PNG[24:]
+        code, im = self.cru("/api/agente/imagem", png, {"X-Agente": self.token_agente()})
+        self.assertEqual(code, 200, im)
+        self.assertEqual((im["largura"], im["altura"]), (40, 20))
+        code, r = self.itens(bid, {"tipo": "imagem", "src": im["src"], "pagina": 2, "x": 10, "y": 300, "largura": 200})
+        img = next(i for i in self.ler_arquivo(bid)["items"] if i["id"] == r["itens_criados"][0])
+        self.assertEqual((img["src"], img["w"], img["h"]), (im["src"], 200, 100))
+        self.assertEqual(self.cru("/api/agente/imagem", b"GIF89a....", {"X-Agente": self.token_agente()})[0], 400)
+        for src in ["/assets/../server.py", "/assets/" + "0" * 40 + ".png", "C:/x.png"]:
+            with self.subTest(src=src):
+                self.assertIn(self.itens(bid, {"tipo": "imagem", "src": src})[0], (400, 404))
+
+    def test_esconder_e_marcar(self):
+        bid, (t1, n2, t3) = self.quadro_de_aula()
+        code, r = self.agente_post(bid, "esconder", {"ids": [t3, t1]})
+        self.assertEqual((code, r.get("escondidos")), (200, 2), r)
+        b = {i["id"]: i for i in self.ler_arquivo(bid)["items"]}
+        self.assertEqual((b[t3]["revelar"], b[t1]["revelar"]), (1, 2))   # a ordem da lista é a ordem da aula
+        self.assertNotIn("revelar", b[n2])
+        code, r = self.agente_post(bid, "esconder", {"ids": [t1], "mostrar": True})
+        self.assertEqual(code, 200, r)
+        self.assertNotIn("revelar", {i["id"]: i for i in self.ler_arquivo(bid)["items"]}[t1])
+        code, r = self.agente_post(bid, "marcar", {"nome": "Exercício da página 2", "pagina": 2})
+        self.assertEqual(code, 200, r)
+        [mk] = self.ler_arquivo(bid)["marcadores"]
+        self.assertEqual((mk["nome"], mk["pagina"]), ("Exercício da página 2", 2))
+        self.ligar(3)
+        self.assertEqual(self.agente_post(bid, "esconder", {"ids": [t1]})[0], 403)   # mudar o que existe: nível 4
+
+    def test_exportar_pdf(self):
+        bid, _ = self.quadro_de_aula()
+        code, r = self.agente_post(bid, "exportar_pdf", {"pasta": "Documentos", "subpasta": "Aulas/Física"})
+        self.assertEqual(code, 409)   # sem janela do Giz aberta (D5)
+        self.assertIn("Abra o Giz Livre", r["erro"])
+        def janela_que_exporta(janela="jpdf"):
+            def rodar():
+                code, r = self.pagina("/api/agente-vivo/fila", "POST", {"janela": janela})
+                cmd = (r or {}).get("comando")
+                if not cmd:
+                    return
+                self.assertEqual((cmd["tipo"], cmd["quadro"]), ("exportar_pdf", bid))
+                self.cru(f"/api/agente-vivo/arquivo?id={cmd['id']}", b"%PDF-1.4 teste\n%%EOF", {"X-Lousa": self.token})
+                self.pagina("/api/agente-vivo/resposta", "POST", {"janela": janela, "id": cmd["id"], "ok": True})
+            t = threading.Thread(target=rodar, daemon=True); t.start(); time.sleep(0.5)
+            return t
+        destino = self.dados / "exportados" / "Documentos" / "Aulas" / "Física"
+        for esperado in ("Aula do agente.pdf", "Aula do agente (2).pdf"):   # nunca sobrescreve
+            t = janela_que_exporta()
+            code, r = self.agente_post(bid, "exportar_pdf", {"pasta": "Documentos", "subpasta": "Aulas/Física"})
+            t.join(5)
+            self.assertEqual(code, 200, r)
+            self.assertEqual(Path(r["arquivo"]), destino / esperado)
+            self.assertTrue((destino / esperado).read_bytes().startswith(b"%PDF-"))
+        for corpo, msg in [({"pasta": "Sistema"}, "pasta"), ({"pasta": "Downloads", "subpasta": "../fora"}, "subpasta"),
+                           ({"pasta": "Downloads", "subpasta": "C:/Windows"}, "subpasta"), ({"pasta": "Downloads", "subpasta": "con"}, "subpasta")]:
+            with self.subTest(corpo=corpo):
+                code, r = self.agente_post(bid, "exportar_pdf", corpo)
+                self.assertEqual(code, 400)
+                self.assertIn(msg, r["erro"])
+        self.assertFalse((self.dados / "fora").exists())
+
+    def test_pergunta_na_apresentacao_fica_gravada(self):
+        self.ligar(4)
+        self.assertFalse(self.pagina("/api/agentes")[1]["apresentacao"])   # desligada de fábrica (D4)
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4, "apresentacao": True})[0], 200)
+        self.assertTrue(self.pagina("/api/agentes")[1]["apresentacao"])
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4, "apresentacao": "sim"})[0], 400)
+        self.assertEqual(self.pagina("/api/agentes", "PUT", {"ligado": True, "nivel": 4, "apresentacao": False})[0], 200)
+        self.assertFalse(self.pagina("/api/agentes")[1]["apresentacao"])
 
     def test_quadro_completo_e_fluxo_de_caderno(self):
         self.ligar()
@@ -1465,6 +1820,59 @@ class ExportTests(unittest.TestCase):
                 module.validar_destino(parent / "novo")
                 module.validar_destino(marked)
                 self.assertEqual(sentinel.read_text(encoding="utf-8"), "preservado")
+
+
+class CaminhoDentroDaPastaTests(unittest.TestCase):
+    """Triagem do CodeQL (25/11/2026): a validação central que todo caminho montado com dado do pedido atravessa."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("servidor_caminho", ROOT / "server.py")
+        cls.srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.srv)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="giz-caminho-")
+        self.raiz = Path(self.temp.name) / "quadros"
+        self.raiz.mkdir()
+        self.antes = self.srv.DADOS, self.srv.LIXEIRA
+        self.srv.DADOS, self.srv.LIXEIRA = self.raiz, self.raiz / "lixeira"
+
+    def tearDown(self):
+        self.srv.DADOS, self.srv.LIXEIRA = self.antes
+        self.temp.cleanup()
+
+    def test_nomes_bons_ficam_na_pasta(self):
+        for nome in ["aula1.json", "a-b_c.png", "x" * 40 + ".pdf", "contorno.json", "console.png", "nula.json"]:
+            with self.subTest(nome=nome):
+                self.assertEqual(self.srv.dentro_da_pasta(self.raiz, nome), self.raiz / nome)
+        self.assertEqual(self.srv.arq_quadro("aula1"), self.raiz / "aula1.json")
+        self.assertEqual(self.srv.arq_quadro("aula1", ".png"), self.raiz / "aula1.png")
+        self.assertEqual(self.srv.arq_lixeira("aula1_20261125-101010-2", ".png"),
+                         self.raiz / "lixeira" / "aula1_20261125-101010-2.png")
+
+    def test_tentativas_de_escapar_sao_recusadas(self):
+        fora = str(Path(self.temp.name) / "fora.json")
+        maus = ["../fora.json", "..\\fora.json", "..", ".", "", "a/../../fora.json", "a\\..\\fora.json", fora,
+                "C:fora.json", "C:\\Windows\\win.ini", "/etc/passwd", "\\\\servidor\\c$\\x.json", "x.json:fluxo",
+                "con", "CON.json", "nul.png", "com1.json", "LPT9.txt", "conin$", "aux.tar.gz", "x.json.",
+                "x.json ", ".oculto", "a\x00.json", "a\n.json", "a" * 121, 7, None]
+        for nome in maus:
+            with self.subTest(nome=nome):
+                with self.assertRaises(self.srv.CaminhoRecusado):
+                    self.srv.dentro_da_pasta(self.raiz, nome)
+        for bid in ["../fora", "con", "a.b", "a/b", "", "x" * 65, None]:
+            with self.subTest(bid=bid):
+                with self.assertRaises(self.srv.CaminhoRecusado):
+                    self.srv.arq_quadro(bid)
+        with self.assertRaises(self.srv.CaminhoRecusado):
+            self.srv.arq_quadro("aula1", ".exe")
+        for nome in ["../x_20260101-000000", "x_20260101-000000/../y", "x", "con"]:
+            with self.subTest(lixeira=nome):
+                with self.assertRaises(self.srv.CaminhoRecusado):
+                    self.srv.arq_lixeira(nome)
+        self.assertIsNone(self.srv.arquivo_pdf_pendente("../" + "a" * 37))
+        self.assertEqual(list(Path(self.temp.name).iterdir()), [self.raiz])   # nada criado fora
+
 
 
 class PacoteTests(unittest.TestCase):
@@ -3125,6 +3533,126 @@ class GravacaoComFalhaDeDiscoTests(unittest.TestCase):
 
 # V1 do pacote 1.18: o agente importa PDF ou PowerPoint e vê a página. O conversor do PowerPoint é simulado (o teste não
 # abre o PowerPoint do computador); o servidor é importado como módulo, com uma pasta de dados temporária.
+class AbrirEscondidoTests(unittest.TestCase):
+    """F6, parte 7 (30/11/2026): o conector abre o Giz Livre escondido (servidor sem janela, só para o agente) quando ele
+    está fechado e o agente está permitido; o servidor fecha sozinho depois de um tempo parado (aqui, 3 s)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("conector_escondido", ROOT / "mcp" / "giz_livre_mcp.py")
+        cls.m = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.m)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="giz-escondido-")
+        self.dados = Path(self.temp.name)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.porta = sock.getsockname()[1]
+        self.env = patch.dict(os.environ, {"GIZ_PYTHON": sys.executable, "GIZ_SERVIDOR": str(ROOT / "server.py"),
+                                           "GIZ_SO_AGENTE_PARADO_S": "3", "GIZ_SEM_DIARIO": "1"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        try:   # o servidor escondido, se ainda estiver no ar
+            pid = json.loads((self.dados / ".agente" / "conexao.json").read_text(encoding="utf-8")).get("pid")
+            if pid:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True) if os.name == "nt" else os.kill(pid, 9)
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.5)
+        self.temp.cleanup()
+
+    def permitir(self, nivel=2):
+        ag = self.dados / ".agente"
+        ag.mkdir(exist_ok=True)
+        (ag / "token").write_text("ab" * 32, encoding="ascii")
+        (ag / "ligado").write_text(str(nivel), encoding="ascii")
+
+    def no_ar(self):
+        try:
+            with socket.create_connection(("127.0.0.1", self.porta), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    def test_fechado_e_permitido_abre_escondido_e_fecha_sozinho(self):
+        self.permitir()
+        cli = self.m.Cliente(str(self.dados), self.porta)
+        self.assertFalse(self.no_ar())
+        r = cli.pedir("GET", "estado")
+        self.assertEqual(r["nivel"], 2)
+        self.assertTrue(self.no_ar())
+        con = json.loads((self.dados / ".agente" / "conexao.json").read_text(encoding="utf-8"))
+        self.assertEqual(con["porta"], self.porta)
+        # sem pedido nenhum, fecha sozinho (aqui 3 s; no programa, 10 min) e apaga o arquivo de conexão
+        for _ in range(60):
+            if not self.no_ar():
+                break
+            time.sleep(0.5)
+        self.assertFalse(self.no_ar())
+        for _ in range(20):
+            if not (self.dados / ".agente" / "conexao.json").exists():
+                break
+            time.sleep(0.25)
+        self.assertFalse((self.dados / ".agente" / "conexao.json").exists())
+
+    def test_desligado_nao_abre(self):
+        cli = self.m.Cliente(str(self.dados), self.porta)
+        with self.assertRaises(self.m.Falha) as e:
+            cli.pedir("GET", "estado")
+        self.assertIn("desligados", str(e.exception))
+        time.sleep(1)
+        self.assertFalse(self.no_ar())
+
+    def test_o_servidor_escondido_recusa_sem_o_agente_permitido(self):
+        r = subprocess.run([sys.executable, str(ROOT / "server.py"), "--so-agente", "--dados", str(self.dados),
+                            "--porta", str(self.porta)], capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 3)
+        self.assertFalse(self.no_ar())
+
+
+class LerParaImportarMcpTests(unittest.TestCase):
+    """F4 (26/11/2026): o conector MCP lê imagens do computador antes de mandar ao Giz Livre."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("conector_mcp", ROOT / "mcp" / "giz_livre_mcp.py")
+        cls.m = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.m)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="giz-mcp-ler-")
+        self.pasta = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def arquivo(self, nome, dados):
+        p = self.pasta / nome
+        p.write_bytes(dados)
+        return str(p)
+
+    def test_aceita_as_imagens_e_confere_o_comeco(self):
+        bons = {"a.png": bytes.fromhex("89504e470d0a1a0a") + b"x", "a.jpg": b"\xff\xd8\xff\xe0x", "a.jpeg": b"\xff\xd8\xff\xdbx",
+                "a.webp": b"RIFF\x00\x00\x00\x00WEBP", "a.gif": b"GIF89a\x01", "a.bmp": b"BM\x00\x00"}
+        for nome, dados in bons.items():
+            with self.subTest(nome=nome):
+                self.assertEqual(self.m.ler_para_importar(self.arquivo(nome, dados)), (nome, dados))
+        for nome, dados in {"b.png": b"\xff\xd8\xff", "b.gif": b"BMxx", "b.tif": b"II*\x00"}.items():
+            with self.subTest(nome=nome), self.assertRaises(self.m.Falha):
+                self.m.ler_para_importar(self.arquivo(nome, dados))
+
+    def test_imagem_maior_que_50_mb_nem_e_lida(self):
+        p = self.pasta / "grande.png"
+        with open(p, "wb") as f:
+            f.write(bytes.fromhex("89504e470d0a1a0a"))
+            f.seek(50 * 1024 * 1024 + 10)
+            f.write(b"\x00")
+        with self.assertRaises(self.m.Falha) as e:
+            self.m.ler_para_importar(str(p))
+        self.assertIn("50 MB", str(e.exception))
+
+
 class ImportarAgenteTests(unittest.TestCase):
     PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                         "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
@@ -3233,6 +3761,75 @@ class ImportarAgenteTests(unittest.TestCase):
         self.assertEqual([i["id"] for i in v["itens"] if i["type"] == "text"], ["t1"])
         with self.assertRaises(self.s.RecusaAgente):
             self.s.pagina_para_agente(r["quadro"], b, 9)
+
+    # F4 (26/11/2026): imagens pelo conector
+    @staticmethod
+    def jpeg(w, h):
+        """Um JPEG mínimo só com os marcadores que importam para o tamanho (SOI, APP0, SOF0, EOI)."""
+        app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        sof0 = b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+        return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9"
+
+    def png_de(self, w, h):
+        return self.PNG[:16] + w.to_bytes(4, "big") + h.to_bytes(4, "big") + self.PNG[24:]
+
+    def test_png_e_jpeg_viram_pagina_na_hora_com_a_proporcao_da_imagem(self):
+        s = self.s
+        self.assertEqual(s.dimensoes_imagem(self.png_de(800, 1600)), (800, 1600))
+        self.assertEqual(s.dimensoes_imagem(self.jpeg(1920, 1080)), (1920, 1080))
+        r = s.importar_para_agente(self.png_de(800, 1600), "Mapa.png", "", "", "", "Geografia", self.cfg)
+        b = self.ler(r["quadro"])
+        self.assertEqual((r["tipo"], r["paginas_importadas"], b["title"], b["folder"]), ("imagem", 1, "Mapa", "Geografia"))
+        self.assertEqual((b["layout"]["w"], b["layout"]["h"], b["layout"]["count"]), (640.0, 1280.0, 1))   # lado maior 1280
+        [i] = b["items"]
+        self.assertTrue(i["src"].startswith("/assets/") and i["src"].endswith(".png") and i["locked"])
+        self.assertTrue((s.DADOS / "assets" / i["src"].rsplit("/", 1)[1]).is_file())
+        # JPEG no fim de um quadro de páginas do agente: uma página nova, a imagem inteira dentro dela
+        r2 = s.importar_para_agente(self.jpeg(1920, 1080), "foto.jpeg", r["quadro"], "", "", "", self.cfg)
+        b = self.ler(r["quadro"])
+        self.assertEqual((r2["tipo"], b["layout"]["count"]), ("imagem", 2))
+        nova = b["items"][1]
+        self.assertTrue(nova["src"].endswith(".jpg"))
+        self.assertLessEqual(nova["w"], 640.0 + 1e-6)
+        self.assertAlmostEqual(nova["w"] / nova["h"], 1920 / 1080, places=3)
+
+    def test_webp_gif_e_bmp_ficam_pendentes_e_a_pagina_converte(self):
+        s = self.s
+        casos = {"webp": b"RIFF\x24\x00\x00\x00WEBPVP8L" + b"\x00" * 30, "gif": b"GIF89a" + b"\x01\x00\x01\x00" + b"\x00" * 20,
+                 "bmp": b"BM" + b"\x00" * 60}
+        for ext, dados in casos.items():
+            with self.subTest(ext=ext):
+                r = s.importar_para_agente(dados, f"figura.{ext}", "", "", "", "", self.cfg)
+                [p] = self.ler(r["quadro"])["items"]
+                self.assertEqual((r["tipo"], p["type"], p["gera"], p["imagem"], r["paginas_importadas"]), ("imagem", "pendente", "pdf", ext, 1))
+                self.assertIn(ext.upper(), r["observacao"])
+                nome = f"{p['pdf']}.{ext}"
+                arq = s.arquivo_pdf_pendente(nome)
+                self.assertEqual((arq.name, arq.read_bytes()), (nome, dados))
+                self.assertEqual(s.TIPO_PENDENTE[s.PDF_PENDENTE_OK.match(nome).group(1)], f"image/{ext}")
+                self.assertFalse(s.apagar_pdf_pendente(nome))   # o quadro ainda espera
+                (s.DADOS / f"{r['quadro']}.json").write_text(json.dumps({"title": "x", "items": []}), encoding="utf-8")
+                self.assertTrue(s.apagar_pdf_pendente(nome))
+        for mau in ["a" * 40 + ".exe", "a" * 40 + ".pdf", "a" * 40 + ".webp/../x", "../" + "a" * 40 + ".gif", "a" * 39 + ".bmp"]:
+            with self.subTest(mau=mau):
+                self.assertIsNone(s.arquivo_pdf_pendente(mau))
+
+    def test_recusas_de_imagem(self):
+        s, R = self.s, self.s.RecusaAgente
+        casos = [(self.jpeg(10, 10), "a.png", "não é uma imagem .png"), (self.PNG, "a.jpg", "não é uma imagem .jpg"),
+                 (b"RIFF\x00\x00\x00\x00AVI ", "a.webp", "não é uma imagem .webp"), (b"nada", "a.gif", "não é uma imagem .gif"),
+                 (self.PNG, "a.tiff", "só arquivos"), (self.PNG[:12] + b"xxxx" + self.PNG[16:], "a.png", "tamanho da imagem")]
+        for conteudo, nome, msg in casos:
+            with self.subTest(nome=nome, msg=msg), self.assertRaises(R) as e:
+                s.importar_para_agente(conteudo, nome, "", "", "", "", self.cfg)
+            self.assertIn(msg, str(e.exception))
+        with self.assertRaises(R) as e:
+            s.importar_para_agente(self.PNG, "a.png", "", "", "1-2", "", self.cfg)
+        self.assertIn("só vale para PDF e PowerPoint", str(e.exception))
+        with self.assertRaises(R) as e:
+            s.importar_para_agente(self.PNG + b"\x00" * (s.IMAGEM_MAX_MB * s.MB), "a.png", "", "", "", "", self.cfg)
+        self.assertIn("mais de 50 MB", str(e.exception))
+        self.assertEqual(list(s.DADOS.glob("*.json")), [])   # nenhum quadro criado
 
     def test_paginas_pedidas(self):
         f = self.s.paginas_pedidas

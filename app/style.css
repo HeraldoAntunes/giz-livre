@@ -54,7 +54,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
 #board { position: fixed; inset: 0; }
 #cv, #ov { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
 #ov { cursor: crosshair; }
-#ov.c-pan { cursor: grab; } #ov.c-panning { cursor: grabbing; }
+/* D12 (26/11/2026): a Mão usa um cursor próprio, traço escuro com halo branco (o "grab" do navegador é uma mão
+   branca de contorno fino, que some no quadro claro e não acompanha o tamanho do cursor do Windows); o do sistema
+   fica de reserva */
+#ov.c-pan { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 24 24' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 13V5.5a1.5 1.5 0 013 0V11M11 11V4a1.5 1.5 0 013 0v7M14 11V5.5a1.5 1.5 0 013 0V12M17 12V8.5a1.5 1.5 0 013 0V14c0 4-2.5 7-7 7h-1c-2.5 0-4-1-5.5-3L3.3 14a1.5 1.5 0 012.3-2L8 14.5V13' stroke='%23ffffff' stroke-width='4.2'/%3E%3Cpath d='M8 13V5.5a1.5 1.5 0 013 0V11M11 11V4a1.5 1.5 0 013 0v7M14 11V5.5a1.5 1.5 0 013 0V12M17 12V8.5a1.5 1.5 0 013 0V14c0 4-2.5 7-7 7h-1c-2.5 0-4-1-5.5-3L3.3 14a1.5 1.5 0 012.3-2L8 14.5V13' stroke='%231a1a1a' stroke-width='1.7'/%3E%3C/svg%3E") 13 13, grab; }
+#ov.c-panning { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 24 24' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 14v-2.5a1.5 1.5 0 013 0V13M11 12.5v-1.5a1.5 1.5 0 013 0v2M14 12.5v-1a1.5 1.5 0 013 0V13.5M17 13a1.5 1.5 0 013 0V15c0 3.5-2.5 6-7 6h-1c-2.5 0-4-1-5.5-3L4.5 16a1.5 1.5 0 012.3-1.8L8 15.5V14' stroke='%23ffffff' stroke-width='4.2'/%3E%3Cpath d='M8 14v-2.5a1.5 1.5 0 013 0V13M11 12.5v-1.5a1.5 1.5 0 013 0v2M14 12.5v-1a1.5 1.5 0 013 0V13.5M17 13a1.5 1.5 0 013 0V15c0 3.5-2.5 6-7 6h-1c-2.5 0-4-1-5.5-3L4.5 16a1.5 1.5 0 012.3-1.8L8 15.5V14' stroke='%231a1a1a' stroke-width='1.7'/%3E%3C/svg%3E") 13 15, grabbing; }
 #ov.c-select { cursor: default; } #ov.c-move { cursor: move; } #ov.c-resize { cursor: nwse-resize; }
 #ov.c-text { cursor: text; } #ov.c-eraser, #ov.c-none { cursor: none; }
 
@@ -570,11 +574,15 @@ dialog .choices .btn { text-align: left; padding: 8px 12px; }
 #board.fundo-escuro .bar .sep { background: rgba(255,255,255,.18); }
 #board.fundo-escuro .bar .status { color: #c8c6c4; }
 #board.fundo-escuro.bars-free .bar:not(.selbar):not(.presentbar)::before { color: #a19f9d; }
-/* a barra da seleção fica branca mesmo na lousa escura, então os ícones dela voltam ao cinza-escuro */
-#board.fundo-escuro .selbar .ib { color: #424242; }
-#board.fundo-escuro .selbar .ib:hover { background: #f0f0f0; }
-#board.fundo-escuro .selbar .ib.on, #board.fundo-escuro .selbar .ib.active { background: var(--accent-soft); color: var(--accent); }
-#board.fundo-escuro .selbar .sep { background: #e0e0e0; }
+/* a barra da seleção e a da apresentação ficam brancas mesmo na lousa escura, então os ícones delas voltam ao
+   cinza-escuro. D12 (26/11/2026): a da apresentação tinha ficado de fora e, na lousa verde ou preta, os ícones dela
+   ficavam brancos sobre branco (medido em tests/e2e_contraste_barras.mjs) */
+#board.fundo-escuro :is(.selbar, .presentbar) .ib { color: #424242; }
+#board.fundo-escuro :is(.selbar, .presentbar) .ib:hover { background: #f0f0f0; }
+#board.fundo-escuro :is(.selbar, .presentbar) .ib.on, #board.fundo-escuro :is(.selbar, .presentbar) .ib.active { background: var(--accent-soft); color: var(--accent); }
+#board.fundo-escuro :is(.selbar, .presentbar) .sep { background: #e0e0e0; }
+/* D12: no Compacto, os botões pequenos da barra do professor (⇄, Aa, X) eram cinza-médio sobre a barra escura */
+#board.fundo-escuro.barras-compacto .teachbar .tb-acoes .ib { color: #c8c6c4; }
 /* escolha de páginas ao inserir PDF/apresentação */
 .pgpick { width: min(960px, 96vw); }
 .pgp-sub { margin: 0 0 8px; font-size: 13px; color: #424242; }
@@ -810,3 +818,12 @@ button:focus:not(:focus-visible) { outline: none; }
 .pdf-agente-aviso { position: absolute; left: 50%; bottom: 74px; transform: translateX(-50%); z-index: 30; max-width: min(640px, 90vw);
   background: #fff8e1; color: #3b2f00; border: 1px solid #e8d48b; border-radius: 8px; padding: 8px 14px; font-size: 13px;
   box-shadow: 0 2px 8px rgba(0,0,0,.12); pointer-events: none; }
+
+/* F6, parte 6 (30/11/2026): selo do agente de IA no quadro aberto e a pergunta na apresentação */
+.ia-selo { position: absolute; left: 14px; bottom: 14px; z-index: 40; display: flex; align-items: center; gap: 8px; padding: 5px 6px 5px 10px;
+  border-radius: 8px; background: #fff; color: #242424; font: 13px "Segoe UI", sans-serif; box-shadow: 0 2px 10px rgba(0,0,0,.18); }
+.ia-selo .btn { padding: 2px 10px; min-height: 28px; }
+.ia-ponto { width: 9px; height: 9px; border-radius: 50%; background: #107c10; box-shadow: 0 0 0 3px rgba(16,124,16,.18); }
+.ia-ponto.pausada { background: #a19f9d; box-shadow: none; }
+.ia-pergunta { position: absolute; left: 50%; top: 18px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px 10px 16px; border-radius: 10px; background: #fff; color: #242424; font: 14px "Segoe UI", sans-serif; box-shadow: 0 6px 24px rgba(0,0,0,.25); }

@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { codigo, entrarNoNavegador } from './acesso.mjs';
 import { pastaTemporaria, pastaDeEvidencia } from './temporario.mjs';
 import { writeFileSync } from 'node:fs';
+import { literalJs } from './literal_js.mjs';
 
 const args = process.argv.slice(2);
 const iR = args.indexOf('--raiz');
@@ -46,11 +47,11 @@ const tecla = async (key, code, vk, modifiers = 0) => { await cdp('Input.dispatc
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers }); };
 const digitar = t => cdp('Input.insertText', { text: t });
 const mouse = (type, x, y) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
-const clicar = sel => avaliar(`document.querySelector(${JSON.stringify(sel)}).click()`);
+const clicar = sel => avaliar(`document.querySelector(${literalJs(sel)}).click()`);
 const api = async (metodo, rota, corpo) => { const r = await fetch(BASE + rota, { method: metodo, headers: { 'X-Lousa': token, 'Content-Type': 'application/json' },
   body: corpo ? JSON.stringify(corpo) : undefined }); return { status: r.status, corpo: await r.json().catch(() => null) }; };
 // confere que a vista está no ponto marcado (centro na tela, mesma largura vista)
-const noPonto = (mk) => avaliar(`(() => { const v = window.__lousa.S.view, c = document.getElementById('cv'), m = ${JSON.stringify(mk)};
+const noPonto = (mk) => avaliar(`(() => { const v = window.__lousa.S.view, c = document.getElementById('cv'), m = ${literalJs(mk)};
   return Math.abs(m.cx * v.zoom + v.x - c.clientWidth / 2) < 3 && Math.abs(m.cy * v.zoom + v.y - c.clientHeight / 2) < 3 && Math.abs(c.clientWidth / v.zoom - m.w) < 2; })()`);
 
 const L = { mode: 'pages', kind: 's169', w: 1280, h: 720, gap: 48, count: 4 };
@@ -69,6 +70,8 @@ try {
     if (m.id) { const f = pend.get(m.id); if (typeof f === 'function') f(m); pend.delete(m.id); return; }
     if (m.method === 'Runtime.exceptionThrown') erros.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text); };
   await cdp('Runtime.enable'); await cdp('Page.enable');
+  // o Edge sem janela às vezes esconde a aba, e a página escondida não recebe quadros de animação (T3)
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }); await cdp('Page.bringToFront');
   await entrarNoNavegador(cdp, BASE, token);
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
 
@@ -120,10 +123,17 @@ try {
 
   // a fitinha leva ao ponto, com o voo
   await tecla('Home', 'Home', 36); await avaliar(`(() => { const S = window.__lousa.S; S.view = { ...S.view, x: S.view.x + 300, y: S.view.y + 2000, zoom: S.view.zoom * 0.5 }; })()`);
-  await clicar('#fitas .fita'); await espera(250);
-  const noMeio = await noPonto(mk);
-  await espera(500);
-  conferir('tocar na fitinha voa até o ponto (com animação, não um salto)', !noMeio && await noPonto(mk));
+  // a animação é medida dentro da página (uma amostra da vista a cada 10 ms, começando junto com o toque): uma leitura
+  // só, pelo CDP, 250 ms depois, chegava atrasada com o PC ocupado e via o voo já terminado (T3)
+  await avaliar(`(() => { const S = window.__lousa.S, de = { ...S.view }, a = window.__amostras = [], t0 = performance.now();
+    const h = setInterval(() => { const v = S.view; a.push({ t: Math.round(performance.now() - t0), x: v.x, y: v.y, z: v.zoom }); if (performance.now() - t0 > 1500) clearInterval(h); }, 10);
+    window.__amostraDe = de; document.querySelector('#fitas .fita').click(); })()`);
+  await espera(1700);
+  const voo = await avaliar(`(() => { const m = ${literalJs(mk)}, c = document.getElementById('cv'), de = window.__amostraDe;
+    const noPonto = v => Math.abs(m.cx * v.z + v.x - c.clientWidth / 2) < 3 && Math.abs(m.cy * v.z + v.y - c.clientHeight / 2) < 3 && Math.abs(c.clientWidth / v.z - m.w) < 2;
+    const a = window.__amostras, meio = a.filter(v => !noPonto(v) && (v.x !== de.x || v.y !== de.y || v.z !== de.zoom));
+    return { amostras: a.length, noMeio: meio.length, chegouEm: (a.find(noPonto) || {}).t, fimNoPonto: !!a.length && noPonto(a.at(-1)) }; })()`);
+  conferir('tocar na fitinha voa até o ponto (com animação, não um salto)', voo.noMeio >= 2 && voo.fimNoPonto && await noPonto(mk), JSON.stringify(voo));
 
   // apresentação: fitinhas escondidas; Marcar e a lista na mini-bandeja
   await clicar('#bPresent'); await espera(1000);
