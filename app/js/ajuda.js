@@ -43,6 +43,7 @@ export const TEMAS = [
       'N ou o botão Folha da mini-bandeja põem uma folha em branco depois da atual. Z liga a lupa; − e + mudam quanto ela amplia.',
       'Na mini-bandeja: a bolinha de cor escolhe cor e espessura juntas; setas, formas e cota têm botão próprio.',
       'Para mostrar na hora: selecione e toque em Esconder até a aula (o olho riscado da barra da seleção); na aula, R ou o botão Revelar mostra um de cada vez.',
+      'Para a barra não atrapalhar: o botão com a seta para baixo, no fim da mini-bandeja, ou a tecla Tab escondem a barra. A alça pequena embaixo, no meio, ou Tab trazem de volta. A escolha fica guardada para a próxima apresentação.',
       'Esc sai da apresentação.'] },
   { id: 'marcadores', titulo: 'Marcadores', icone: 'fita', alvo: '#tMarcar',
     figura: [['fita', 'Marcar'], ['lista', 'Marcadores']], destaque: 0,

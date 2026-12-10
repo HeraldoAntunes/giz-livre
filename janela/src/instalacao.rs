@@ -74,17 +74,65 @@ pub fn pasta_para_instalar() -> bool {
     programa_ao_lado() && exe.parent().is_some_and(|p| p.join(MARCA_INSTALAR).exists()) && !mesmo_arquivo(&exe, &destino.exe())
 }
 
-fn copiar_arvore(de: &Path, para: &Path) -> io::Result<u64> {
+// ---- F8: acompanhar a instalação (janela de progresso) ----
+/// As etapas da instalação, na ordem.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Etapa { Copiando, Fechando, Trocando, Atalhos }
+
+/// Quem acompanha a instalação: a janela de progresso (instalando.rs) ou ninguém (`()`, nos testes e no modo
+/// silencioso de verdade). `cancelado` só é consultado onde parar é seguro: na cópia para o preparo e na espera do Giz
+/// aberto fechar; na troca, nos atalhos e no registro, nunca.
+pub trait Acompanhar {
+    fn etapa(&self, _e: Etapa) {}
+    /// bytes copiados até agora e o total da cópia
+    fn copiado(&self, _feito: u64, _total: u64) {}
+    /// quantos processos do Giz aberto vão ser fechados (0: nenhum aberto)
+    fn fechando(&self, _n: usize) {}
+    fn cancelado(&self) -> bool { false }
+}
+impl Acompanhar for () {}
+
+pub const CANCELADO: &str = "A instalação foi cancelada. Nada foi mudado.";
+fn erro_cancelado() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, CANCELADO) }
+pub fn foi_cancelado(e: &io::Error) -> bool { e.kind() == io::ErrorKind::Interrupted && e.to_string() == CANCELADO }
+
+// D6: depois da troca, a versão nova já está no lugar e conferida; atalho ou registro que falham viram aviso (com o
+// que faltou e como resolver), não erro de instalação
+pub const AVISO_MENU: &str = "O Giz Livre foi instalado, mas o atalho do menu Iniciar não foi criado. Para abrir, use \
+    o atalho da Área de Trabalho. Para criar o atalho, rode de novo o mesmo arquivo de instalação.";
+pub const AVISO_AREA: &str = "O Giz Livre foi instalado, mas o atalho da Área de Trabalho não foi criado. Para abrir, \
+    procure \"Giz Livre\" no menu Iniciar.";
+pub const AVISO_REGISTRO: &str = "O Giz Livre foi instalado e funciona, mas não entrou na lista de Aplicativos \
+    instalados do Windows. Para corrigir, rode de novo o mesmo arquivo de instalação.";
+
+/// Copia um arquivo em blocos, contando o andamento e parando se pedirem para cancelar.
+fn copiar_arquivo(de: &mut dyn io::Read, para: &Path, feito: &mut u64, total: u64, ac: &dyn Acompanhar) -> io::Result<u64> {
+    let mut saida = fs::File::create(para)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        if ac.cancelado() { return Err(erro_cancelado()); }
+        let lido = de.read(&mut buf)?;
+        if lido == 0 { break; }
+        saida.write_all(&buf[..lido])?;
+        n += lido as u64;
+        *feito += lido as u64;
+        ac.copiado(*feito, total);
+    }
+    Ok(n)
+}
+
+fn copiar_arvore(de: &Path, para: &Path, feito: &mut u64, total: u64, ac: &dyn Acompanhar) -> io::Result<u64> {
     if de.is_dir() {
         fs::create_dir_all(para)?;
-        let mut total = 0;
+        let mut soma = 0;
         for item in fs::read_dir(de)? {
             let item = item?;
-            total += copiar_arvore(&item.path(), &para.join(item.file_name()))?;
+            soma += copiar_arvore(&item.path(), &para.join(item.file_name()), feito, total, ac)?;
         }
-        Ok(total)
+        Ok(soma)
     } else {
-        fs::copy(de, para)
+        copiar_arquivo(&mut fs::File::open(de)?, para, feito, total, ac)
     }
 }
 
@@ -96,6 +144,82 @@ impl Registro {
     }
     fn anotar(&mut self, msg: &str) {
         if let Some(f) = &mut self.0 { let _ = writeln!(f, "{msg}"); }
+    }
+}
+
+/// D2 do F8: a instalação mostra a janela de progresso com o /SILENT, que é o que o Sobre de todas as versões passa ao
+/// instalador da versão nova. O /VERYSILENT e o --instalar (winget, testes, VM) continuam sem janela nenhuma.
+pub fn mostra_janela_de_progresso(args: &[String]) -> bool {
+    let tem = |a: &str| args.iter().any(|x| x.eq_ignore_ascii_case(a));
+    tem("/SILENT") && !tem("/VERYSILENT") && !tem("--instalar")
+}
+
+/// A janela de progresso acompanhando a instalação (instalando.rs). Textos curtos, no tom do professor; % só na cópia,
+/// que é a única etapa com andamento de verdade.
+#[derive(Default)]
+struct NaJanela { pct: std::cell::Cell<i32>, fechou: std::cell::Cell<bool> }
+
+impl Acompanhar for NaJanela {
+    fn etapa(&self, e: Etapa) {
+        use crate::instalando::{etapa, Botoes};
+        match e {
+            Etapa::Copiando => etapa("Copiando os arquivos…", Some(0.0), Botoes::Cancelar),
+            Etapa::Fechando => {}   // só se houver Giz aberto (fechando)
+            Etapa::Trocando => etapa("Instalando a versão nova…", Some(0.85), Botoes::CancelarDesligado),
+            Etapa::Atalhos => etapa("Criando os atalhos…", Some(0.95), Botoes::CancelarDesligado),
+        }
+    }
+    fn copiado(&self, feito: u64, total: u64) {
+        if total == 0 || crate::instalando::cancelou() { return; }
+        let f = (feito as f64 / total as f64).min(1.0);
+        let pct = (f * 100.0).floor() as i32;
+        if pct == self.pct.get() { return; }
+        self.pct.set(pct);
+        crate::instalando::etapa(&format!("Copiando os arquivos… {pct}%"), Some(0.75 * f as f32), crate::instalando::Botoes::Cancelar);
+    }
+    fn fechando(&self, n: usize) {
+        if n == 0 { return; }
+        self.fechou.set(true);
+        // sem %: não se sabe quanto o quadro aberto leva para salvar
+        crate::instalando::etapa("Fechando o Giz Livre aberto. Se houver um quadro aberto, ele é salvo antes.", None,
+            crate::instalando::Botoes::Cancelar);
+    }
+    fn cancelado(&self) -> bool { crate::instalando::cancelou() }
+}
+
+fn titulo_da_janela(instalada: Option<&str>) -> (String, String) {
+    match instalada {
+        Some(v) if v != VERSAO => ("Atualizando o Giz Livre".into(), format!("da versão {v} para a {VERSAO}")),
+        Some(_) => ("Instalando o Giz Livre".into(), format!("versão {VERSAO}")),
+        None => ("Instalando o Giz Livre".into(), format!("versão {VERSAO}")),
+    }
+}
+
+/// Abre o Giz Livre instalado. Com a janela de progresso na tela, ela passa a dizer "Abrindo o Giz Livre…" e só sai
+/// quando a janela da versão nova aparece (no máximo 10 s): entre uma e outra não fica instante vazio.
+pub fn abrir_instalado(exe: &Path, args: &[&str]) -> bool {
+    let janela = crate::instalando::aberta();
+    if janela { crate::instalando::etapa("Abrindo o Giz Livre…", Some(1.0), crate::instalando::Botoes::Nenhum); }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).current_dir(exe.parent().unwrap_or(Path::new(".")));
+    // teste da atualização (tests/atualizar_da_1_15.mjs): reabre com os quadros de teste, nunca os reais
+    if let Some(d) = std::env::var_os("GIZ_TESTE_DADOS") { cmd.arg("--dados").arg(d); }
+    let r = cmd.spawn();
+    if let (true, Ok(filho)) = (janela, &r) {
+        crate::instalando::esperar_janela_de(filho.id(), Duration::from_secs(10));
+    }
+    crate::instalando::fechar();
+    r.is_ok()
+}
+
+/// Depois de cancelar ou de um erro: se o Giz Livre estava aberto e foi fechado (por esta instalação ou pelo Sobre,
+/// que fecha a lousa antes de chamar o instalador), abre de novo a versão que ficou.
+fn reabrir_a_que_ficou(destino: &Destino, fechado: bool) {
+    let eu = std::process::id();
+    if fechado && destino.exe().exists() && processos_na_pasta(&destino.programa, eu).is_empty() {
+        abrir_instalado(&destino.exe(), &[]);
+    } else {
+        crate::instalando::fechar();
     }
 }
 
@@ -111,30 +235,60 @@ pub fn comandos() -> Option<i32> {
     }
     if !silencioso { return None; }
     let mut log = Registro::abrir();
-    log.anotar(&format!("Giz Livre {VERSAO}: instalação em silêncio"));
+    let janela = mostra_janela_de_progresso(&args);
+    log.anotar(&format!("Giz Livre {VERSAO}: instalação {}", if janela { "com a janela de progresso" } else { "em silêncio" }));
     let (Ok(atual), Some(destino)) = (std::env::current_exe(), Destino::da_conta()) else { return Some(1) };
-    match instalar(&destino, &atual, PACOTE, &mut log) {
-        Ok(()) => {
+    let na_janela = NaJanela::default();
+    let ac: &dyn Acompanhar = if janela {
+        let instalada = ler_texto(HKCU, &destino.chave, "DisplayVersion").filter(|_| destino.exe().exists());
+        let (t, s) = titulo_da_janela(instalada.as_deref());
+        crate::instalando::abrir(&t, &s);
+        &na_janela
+    } else { &() };
+    match instalar_com(&destino, &atual, PACOTE, &mut log, ac) {
+        Ok(avisos) => {
             log.anotar("instalado");
-            if let Some(v) = versao_para_todos() { log.anotar(&format!("aviso: há também a {v} instalada para todos os usuários")); }
+            for a in &avisos { log.anotar(&format!("aviso: {a}")); crate::instalando::escolher(a, crate::instalando::Botoes::Ok); }
+            if let Some(v) = versao_para_todos() {
+                log.anotar(&format!("aviso: há também a {v} instalada para todos os usuários"));
+                if let Some(a) = aviso_para_todos(Some(v)) { crate::instalando::escolher(&a, crate::instalando::Botoes::Ok); }
+            }
             if reabrir {
-                let mut cmd = std::process::Command::new(destino.exe());
-                cmd.arg("--depois-de-atualizar").current_dir(&destino.programa);
-                // teste da atualização (tests/atualizar_da_1_15.mjs): reabre com os quadros de teste, nunca os reais
-                if let Some(d) = std::env::var_os("GIZ_TESTE_DADOS") { cmd.arg("--dados").arg(d); }
-                let ok = cmd.spawn().is_ok();
+                let ok = abrir_instalado(&destino.exe(), &["--depois-de-atualizar"]);
                 log.anotar(&format!("programa aberto de novo: {ok}"));
+            } else {
+                crate::instalando::fechar();
             }
             Some(0)
         }
-        Err(e) => { log.anotar(&format!("ERRO: {e}")); Some(1) }
+        Err(e) if foi_cancelado(&e) => {
+            log.anotar("cancelado pela pessoa; nada foi mudado");
+            // o Sobre já tinha fechado a lousa (reabrir): ela volta, na versão de antes
+            reabrir_a_que_ficou(&destino, reabrir || na_janela.fechou.get());
+            Some(1)
+        }
+        Err(e) => {
+            log.anotar(&format!("ERRO: {e}"));
+            if janela {
+                let tem_antiga = destino.exe().exists();
+                let botoes = if tem_antiga { crate::instalando::Botoes::AbrirFechar } else { crate::instalando::Botoes::Fechar };
+                let msg = format!("Não deu para instalar a versão nova.{}\n\n{e}",
+                    if tem_antiga { " A versão que já estava continua instalada." } else { "" });
+                if crate::instalando::escolher(&msg, botoes) == crate::instalando::Escolha::Abrir {
+                    abrir_instalado(&destino.exe(), &[]);
+                } else {
+                    crate::instalando::fechar();
+                }
+            }
+            Some(1)
+        }
     }
 }
 
 pub enum Seguir { Abrir(PathBuf), Sair }
 
 /// Este exe foi aberto sozinho (sem o programa ao lado): é o instalador. Pergunta e instala, ou abre a cópia já
-/// instalada (mesma versão ou mais nova).
+/// instalada (mesma versão ou mais nova). Depois do OK, a janela de progresso fica na tela até a lousa abrir (F8).
 pub fn ao_abrir() -> Seguir {
     let Ok(atual) = std::env::current_exe() else { return Seguir::Sair };
     let Some(destino) = Destino::da_conta() else { return Seguir::Sair };
@@ -153,14 +307,29 @@ pub fn ao_abrir() -> Seguir {
             administrador), cria os atalhos no menu Iniciar e na Área de Trabalho e abre a lousa."),
     };
     if perguntar(&pergunta, 0x1 | 0x20) != 1 { return Seguir::Sair; }   // OK/Cancelar, pergunta
+    let (t, s) = titulo_da_janela(instalada.as_deref());
+    crate::instalando::abrir(&t, &s);
+    let na_janela = NaJanela::default();
     let mut log = Registro(None);
-    match instalar(&destino, &atual, PACOTE, &mut log) {
-        Ok(()) => {
-            if let Some(aviso) = aviso_para_todos(versao_para_todos()) { avisar(&aviso); }
+    match instalar_com(&destino, &atual, PACOTE, &mut log, &na_janela) {
+        Ok(avisos) => {
+            for a in &avisos { crate::instalando::escolher(a, crate::instalando::Botoes::Ok); }
+            if let Some(aviso) = aviso_para_todos(versao_para_todos()) { crate::instalando::escolher(&aviso, crate::instalando::Botoes::Ok); }
             Seguir::Abrir(destino.exe())
         }
+        Err(e) if foi_cancelado(&e) => {
+            reabrir_a_que_ficou(&destino, na_janela.fechou.get());
+            Seguir::Sair
+        }
         Err(e) => {
-            avisar(&format!("Não foi possível instalar o Giz Livre.\n\n{e}"));
+            let tem_antiga = instalada.is_some() && destino.exe().exists();
+            let botoes = if tem_antiga { crate::instalando::Botoes::AbrirFechar } else { crate::instalando::Botoes::Fechar };
+            let msg = format!("Não deu para instalar o Giz Livre.{}\n\n{e}",
+                if tem_antiga { " A versão que já estava continua instalada." } else { "" });
+            if crate::instalando::escolher(&msg, botoes) == crate::instalando::Escolha::Abrir {
+                return Seguir::Abrir(destino.exe());
+            }
+            crate::instalando::fechar();
             Seguir::Sair
         }
     }
@@ -188,9 +357,23 @@ fn apagar(p: &Path) -> io::Result<()> {
 }
 
 /// Abre o zip do pacote dentro de `pasta`.
+#[cfg(test)]
 pub fn extrair(pacote: &[u8], pasta: &Path) -> io::Result<u64> {
+    let mut feito = 0;
+    extrair_com(pacote, pasta, &mut feito, tamanho_do_pacote(pacote)?, &())
+}
+
+/// Quantos bytes o pacote tem quando aberto (o total da barra de progresso).
+fn tamanho_do_pacote(pacote: &[u8]) -> io::Result<u64> {
     let mut z = zip::ZipArchive::new(io::Cursor::new(pacote)).map_err(io::Error::other)?;
     let mut total = 0;
+    for i in 0..z.len() { total += z.by_index(i).map_err(io::Error::other)?.size(); }
+    Ok(total)
+}
+
+fn extrair_com(pacote: &[u8], pasta: &Path, feito: &mut u64, total: u64, ac: &dyn Acompanhar) -> io::Result<u64> {
+    let mut z = zip::ZipArchive::new(io::Cursor::new(pacote)).map_err(io::Error::other)?;
+    let mut soma = 0;
     for i in 0..z.len() {
         let mut f = z.by_index(i).map_err(io::Error::other)?;
         // enclosed_name recusa caminhos que saem da pasta (../, absolutos)
@@ -201,10 +384,9 @@ pub fn extrair(pacote: &[u8], pasta: &Path) -> io::Result<u64> {
             continue;
         }
         if let Some(p) = alvo.parent() { fs::create_dir_all(p)?; }
-        let mut saida = fs::File::create(&alvo)?;
-        total += io::copy(&mut f, &mut saida)?;
+        soma += copiar_arquivo(&mut f, &alvo, feito, total, ac)?;
     }
-    Ok(total)
+    Ok(soma)
 }
 
 // A instalação é uma troca única: o pacote novo inteiro (Python, servidor, textos e o exe) é montado e conferido numa
@@ -342,21 +524,29 @@ fn recuperar_troca_parada(programa: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Monta o pacote novo em `preparo` e confere que ele tem o essencial para abrir.
-fn preparar(preparo: &Path, origem: &Path, pacote: &[u8], log: &mut Registro) -> io::Result<()> {
+/// Monta o pacote novo em `preparo` (e o exe, se `exe` vier) e confere que ele tem o essencial para abrir. O
+/// andamento vai para `ac`, byte a byte, sobre o total de tudo o que é copiado.
+fn preparar(preparo: &Path, origem: &Path, pacote: &[u8], exe: Option<&Path>, log: &mut Registro, ac: &dyn Acompanhar)
+    -> io::Result<()> {
     apagar(preparo)?;
     fs::create_dir_all(preparo)?;
+    let de = origem.parent().ok_or_else(|| io::Error::other("sem a pasta do instalador"))?;
+    let do_exe = if exe.is_some() { fs::metadata(origem).map(|m| m.len()).unwrap_or(0) } else { 0 };
+    let mut feito = 0;
     // dentro do exe (zip) ou, na pasta de instalação, ao lado dele
     if pacote.len() > 100 {
-        let n = extrair(pacote, preparo)?;
+        let total = tamanho_do_pacote(pacote)? + do_exe;
+        let n = extrair_com(pacote, preparo, &mut feito, total, ac)?;
         log.anotar(&format!("pacote extraído: {n} bytes"));
+        if let Some(e) = exe { copiar_arquivo(&mut fs::File::open(origem)?, e, &mut feito, total, ac)?; }
     } else {
-        let de = origem.parent().ok_or_else(|| io::Error::other("sem a pasta do instalador"))?;
+        let itens: Vec<_> = DO_PACOTE.iter().filter(|n| de.join(n).exists()).collect();
+        let total = itens.iter().map(|n| { let p = de.join(n); if p.is_dir() { tamanho_da_pasta(&p) } else {
+            fs::metadata(&p).map(|m| m.len()).unwrap_or(0) } }).sum::<u64>() + do_exe;
         let mut n = 0;
-        for nome in DO_PACOTE {
-            if de.join(nome).exists() { n += copiar_arvore(&de.join(nome), &preparo.join(nome))?; }
-        }
+        for nome in itens { n += copiar_arvore(&de.join(nome), &preparo.join(nome), &mut feito, total, ac)?; }
         log.anotar(&format!("pasta copiada: {n} bytes"));
+        if let Some(e) = exe { copiar_arquivo(&mut fs::File::open(origem)?, e, &mut feito, total, ac)?; }
     }
     if !preparo.join("python").join("pythonw.exe").is_file() || !preparo.join("servidor").join("server.py").is_file() {
         return Err(io::Error::other("o pacote do Giz Livre está incompleto (falta a pasta python ou servidor): extraia \
@@ -399,26 +589,38 @@ fn trocar(programa: &Path, preparo: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn instalar(destino: &Destino, origem: &Path, pacote: &[u8], log: &mut Registro) -> io::Result<()> {
+/// Instala sem ninguém acompanhando (só os testes). Devolve os avisos do fim (D6).
+#[cfg(test)]
+pub fn instalar(destino: &Destino, origem: &Path, pacote: &[u8], log: &mut Registro) -> io::Result<Vec<String>> {
+    instalar_com(destino, origem, pacote, log, &())
+}
+
+pub fn instalar_com(destino: &Destino, origem: &Path, pacote: &[u8], log: &mut Registro, ac: &dyn Acompanhar)
+    -> io::Result<Vec<String>> {
     let atualizacao = ler_texto(HKCU, &destino.chave, "DisplayVersion").is_some();
     fs::create_dir_all(&destino.programa)?;
     recuperar_troca_parada(&destino.programa)?;
-    // 1) o pacote novo inteiro, preparado e conferido antes de mexer na instalação
+    // 1) o pacote novo inteiro, preparado e conferido antes de mexer na instalação (pode cancelar: nada mudou ainda)
+    ac.etapa(Etapa::Copiando);
     let preparo = destino.programa.join(PREPARO);
     let exe = destino.exe();
-    let r = preparar(&preparo, origem, pacote, log)
-        .and_then(|()| if mesmo_arquivo(origem, &exe) { Ok(()) } else { fs::copy(origem, preparo.join(EXE)).map(|_| ()) });
+    let exe_novo = preparo.join(EXE);
+    let r = preparar(&preparo, origem, pacote, (!mesmo_arquivo(origem, &exe)).then_some(exe_novo.as_path()), log, ac);
     if let Err(e) = r {
         let _ = apagar(&preparo);
         return Err(e);
     }
     // 2) a versão aberta (janela própria, ou o GizLivre.exe do PyInstaller com o Edge) sai antes da troca; se uma
-    //    janela da lousa ficar aberta, nada é mexido
-    match fechar_programa(&destino.programa, origem) {
+    //    janela da lousa ficar aberta, nada é mexido (pode cancelar enquanto espera)
+    ac.etapa(Etapa::Fechando);
+    match fechar_programa(&destino.programa, origem, ac) {
         Ok(n) => log.anotar(&format!("programas fechados: {n}")),
         Err(e) => { let _ = apagar(&preparo); return Err(e); }
     }
+    // a última chance de cancelar: daqui em diante são segundos e não se para
+    if ac.cancelado() { let _ = apagar(&preparo); return Err(erro_cancelado()); }
     // 3) a troca única, com o diário (ver trocar)
+    ac.etapa(Etapa::Trocando);
     trocar(&destino.programa, &preparo).inspect_err(|_| { let _ = apagar(&preparo); })?;
     // 4) concluída: a reserva, o preparo e os restos do Inno Setup e do PyInstaller saem; o diário só depois de a reserva
     //    sair de fato (senão fica "concluida" e a próxima vez só termina a limpeza)
@@ -426,18 +628,32 @@ pub fn instalar(destino: &Destino, origem: &Path, pacote: &[u8], log: &mut Regis
     limpar(&destino.programa, &RESTOS);
     if limpo { let _ = fs::remove_file(destino.programa.join(DIARIO)); } else { log.anotar("reserva presa; sai na próxima vez"); }
     // 5) atalhos: o do menu Iniciar sempre; o da Área de Trabalho na instalação nova, ou na atualização se já existia.
-    //    O "Giz Livre - pasta dos quadros" do Inno fica como está.
+    //    O "Giz Livre - pasta dos quadros" do Inno fica como está. A versão nova já está no lugar: o que falhar daqui em
+    //    diante vira aviso (D6), não desfaz a instalação.
+    ac.etapa(Etapa::Atalhos);
+    let mut avisos = vec![];
     let _ = fs::remove_file(destino.menu.join(ATALHO_DESINSTALAR));
     let area = destino.area.join(ATALHO);
     let com_area = !atualizacao || area.exists();
     {
         let _com = Com::iniciar();
-        criar_atalho(&destino.menu.join(ATALHO), &exe, &destino.programa)?;
-        if com_area { criar_atalho(&area, &exe, &destino.programa)?; }
+        if let Err(e) = criar_atalho(&destino.menu.join(ATALHO), &exe, &destino.programa) {
+            log.anotar(&format!("aviso: {e}"));
+            avisos.push(AVISO_MENU.to_string());
+        }
+        if com_area {
+            if let Err(e) = criar_atalho(&area, &exe, &destino.programa) {
+                log.anotar(&format!("aviso: {e}"));
+                avisos.push(AVISO_AREA.to_string());
+            }
+        }
     }
-    registrar(destino, &exe)?;
+    if let Err(e) = registrar(destino, &exe) {
+        log.anotar(&format!("aviso: {e}"));
+        avisos.push(AVISO_REGISTRO.to_string());
+    }
     unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };   // SHCNE_ASSOCCHANGED: refaz ícones
-    Ok(())
+    Ok(avisos)
 }
 
 pub fn desinstalar(destino: &Destino, atual: &Path, silencioso: bool) -> io::Result<()> {
@@ -447,7 +663,7 @@ pub fn desinstalar(destino: &Destino, atual: &Path, silencioso: bool) -> io::Res
     }
     // o programa sai primeiro (auditoria de 29/10/2026, rodada 2): antes, registro e atalhos saíam e, se o exe não
     // pudesse ser movido, a desinstalação ficava pela metade. Se ele não sair, nada é mexido.
-    if let Err(e) = fechar_programa(&destino.programa, atual) {
+    if let Err(e) = fechar_programa(&destino.programa, atual, &()) {
         if !silencioso { avisar(&e.to_string()); }
         return Err(e);
     }
@@ -527,16 +743,20 @@ const FICOU_ABERTO: &str = "O Giz Livre continua aberto, talvez com um quadro qu
 /// gravação falhou e o professor escolheu não fechar. Uma janela da lousa nunca é encerrada à força: se alguma
 /// continuar aberta, devolve erro e quem chamou não mexe em nada. Só o que não tem janela da lousa (o servidor, ou a
 /// 1.x do PyInstaller, que mostrava a lousa no Edge) é encerrado depois do prazo.
-fn fechar_programa(pasta: &Path, este: &Path) -> io::Result<usize> {
+fn fechar_programa(pasta: &Path, este: &Path, ac: &dyn Acompanhar) -> io::Result<usize> {
     let eu = std::process::id();
     let lista: Vec<_> = processos_na_pasta(pasta, eu).into_iter().filter(|(_, c)| !mesmo_arquivo(c, este)).collect();
     if lista.is_empty() { return Ok(0); }
+    ac.fechando(lista.len());
+    if ac.cancelado() { return Err(erro_cancelado()); }
     let janelas: usize = lista.iter().map(|(pid, _)| janelas_da_lousa(*pid, true)).sum();
     // sem janela da lousa, não há a quem pedir: não espera
     let prazo = if janelas > 0 { ESPERA_JANELA } else { Duration::from_secs(2) };
     let inicio = Instant::now();
     while inicio.elapsed() < prazo {
         if processos_na_pasta(pasta, eu).iter().all(|(_, c)| mesmo_arquivo(c, este)) { return Ok(lista.len()); }
+        // F8: a pessoa pode desistir enquanto espera; nada foi mexido (quem chamou reabre o que já tiver fechado)
+        if ac.cancelado() { return Err(erro_cancelado()); }
         std::thread::sleep(Duration::from_millis(200));
     }
     let restam: Vec<_> = processos_na_pasta(pasta, eu).into_iter().filter(|(_, c)| !mesmo_arquivo(c, este)).collect();
@@ -1382,5 +1602,229 @@ mod testes {
         assert!(instalar(&d, &origem, &[], &mut Registro(None)).is_err());
         continua_a_antiga(&d);
         let _ = fs::remove_dir_all(base);
+    }
+
+    // ---- F8: barra de progresso, Cancelar e avisos ----
+    use std::cell::{Cell, RefCell};
+
+    /// Grava o que a instalação conta e cancela onde mandarem.
+    #[derive(Default)]
+    struct Espiao {
+        etapas: RefCell<Vec<Etapa>>,
+        copias: RefCell<Vec<(u64, u64)>>,
+        cancelar_depois_de: Cell<Option<usize>>,   // cancela depois de N avisos de cópia
+        cancelar_na: Cell<Option<Etapa>>,          // cancela ao chegar nesta etapa
+        cancelou: Cell<bool>,
+    }
+    impl Acompanhar for Espiao {
+        fn etapa(&self, e: Etapa) {
+            self.etapas.borrow_mut().push(e);
+            if self.cancelar_na.get() == Some(e) { self.cancelou.set(true); }
+        }
+        fn copiado(&self, feito: u64, total: u64) {
+            self.copias.borrow_mut().push((feito, total));
+            if self.cancelar_depois_de.get().is_some_and(|n| self.copias.borrow().len() >= n) { self.cancelou.set(true); }
+        }
+        fn cancelado(&self) -> bool { self.cancelou.get() }
+    }
+
+    /// Retrato da pasta: cada arquivo (caminho e conteúdo) num hash só, como o "antes e depois" da gestão.
+    fn hash_da_pasta(p: &Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn juntar(base: &Path, p: &Path, lista: &mut Vec<(String, Vec<u8>)>) {
+            let mut itens: Vec<_> = fs::read_dir(p).unwrap().flatten().collect();
+            itens.sort_by_key(|e| e.file_name());
+            for e in itens {
+                let c = e.path();
+                if c.is_dir() { juntar(base, &c, lista); }
+                else { lista.push((c.strip_prefix(base).unwrap().display().to_string(), fs::read(&c).unwrap())); }
+            }
+        }
+        let mut lista = vec![];
+        juntar(p, p, &mut lista);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lista.hash(&mut h);
+        h.finish()
+    }
+
+    // pasta de instalação com arquivos grandes o bastante para a cópia avisar várias vezes (blocos de 1 MB)
+    fn pasta_do_zip_grande(base: &Path) -> PathBuf {
+        let exe = pasta_do_zip(base, true);
+        let de = exe.parent().unwrap();
+        fs::write(de.join("python/python313.dll"), vec![7u8; 3 << 20]).unwrap();
+        fs::write(de.join("servidor/grande.bin"), vec![9u8; 2 << 20]).unwrap();
+        exe
+    }
+
+    #[test]
+    fn copia_conta_o_andamento_ate_o_total_e_segue_a_ordem_das_etapas() {
+        let (d, base) = instalada_antes("andamento");
+        let origem = pasta_do_zip_grande(&base);
+        simular(0, false);
+        let e = Espiao::default();
+        assert!(instalar_com(&d, &origem, &[], &mut Registro(None), &e).unwrap().is_empty());
+        let copias = e.copias.borrow();
+        assert!(copias.len() >= 5, "a cópia deveria avisar a cada bloco: {}", copias.len());
+        assert!(copias.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1), "o andamento só cresce, com o mesmo total");
+        let (feito, total) = *copias.last().unwrap();
+        assert_eq!(feito, total, "a cópia termina em 100%");
+        assert_eq!(*e.etapas.borrow(), vec![Etapa::Copiando, Etapa::Fechando, Etapa::Trocando, Etapa::Atalhos]);
+        drop(copias);
+        assert_eq!(fs::read(d.programa.join("python/python313.dll")).unwrap().len(), 3 << 20);
+        apagar_chave_de_teste(&d);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn o_pacote_dentro_do_exe_tambem_conta_o_andamento() {
+        let d = destino_de_teste("andamento-zip");
+        let base = d.programa.parent().unwrap().parent().unwrap().to_path_buf();
+        let origem = base.join("baixado").join(EXE);
+        fs::create_dir_all(origem.parent().unwrap()).unwrap();
+        fs::write(&origem, vec![1u8; 1 << 20]).unwrap();
+        let pacote = pacote_de_teste(&vec![5u8; 2 << 20]);
+        let e = Espiao::default();
+        instalar_com(&d, &origem, &pacote, &mut Registro(None), &e).unwrap();
+        let (feito, total) = *e.copias.borrow().last().unwrap();
+        assert_eq!(feito, total);
+        assert!(total >= 3 << 20, "o total soma o pacote e o exe: {total}");
+        apagar_chave_de_teste(&d);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // complemento da gestão: depois de cancelar na cópia, a instalação velha fica intacta, conferida pelo hash da
+    // pasta antes e depois
+    #[test]
+    fn cancelar_na_copia_deixa_a_instalacao_velha_intacta() {
+        let (d, base) = instalada_antes("cancelar-copia");
+        let origem = pasta_do_zip_grande(&base);
+        simular(0, false);
+        let antes = hash_da_pasta(&d.programa);
+        let e = Espiao::default();
+        e.cancelar_depois_de.set(Some(2));
+        let erro = instalar_com(&d, &origem, &[], &mut Registro(None), &e).unwrap_err();
+        assert!(foi_cancelado(&erro), "{erro}");
+        assert_eq!(*e.etapas.borrow(), vec![Etapa::Copiando], "parou na cópia, sem fechar nem trocar nada");
+        assert!(!d.programa.join(PREPARO).exists(), "o preparo saiu");
+        assert_eq!(hash_da_pasta(&d.programa), antes, "a pasta da instalação velha mudou");
+        continua_a_antiga(&d);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // a troca não se cancela: um pedido de cancelar que chega nela (ou depois) é ignorado e a versão nova entra inteira
+    #[test]
+    fn cancelar_na_troca_nao_vale_e_a_nova_entra_inteira() {
+        for etapa in [Etapa::Trocando, Etapa::Atalhos] {
+            let (d, base) = instalada_antes(&format!("cancelar-{etapa:?}"));
+            let origem = pasta_do_zip(&base, true);
+            simular(0, false);
+            let e = Espiao::default();
+            e.cancelar_na.set(Some(etapa));
+            assert!(instalar_com(&d, &origem, &[], &mut Registro(None), &e).is_ok(), "{etapa:?}");
+            continua_a_nova(&d);
+            apagar_chave_de_teste(&d);
+            let _ = fs::remove_dir_all(base);
+        }
+    }
+
+    // cancelar enquanto espera o Giz aberto fechar: para de esperar, nada é encerrado e nada muda na pasta
+    #[test]
+    fn cancelar_na_espera_do_giz_aberto_nao_mexe_em_nada() {
+        let (d, base) = instalada_antes("cancelar-espera");
+        // um programa rodando de dentro da pasta da instalação (uma cópia do ping, que fica 30 s vivo)
+        let ping = d.programa.join("ping.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &ping).unwrap();
+        let mut vivo = std::process::Command::new(&ping).args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null()).spawn().unwrap();
+        let origem = pasta_do_zip(&base, true);
+        simular(0, false);
+        let antes = hash_da_pasta(&d.programa);
+        let e = Espiao::default();
+        e.cancelar_na.set(Some(Etapa::Fechando));
+        let erro = instalar_com(&d, &origem, &[], &mut Registro(None), &e).unwrap_err();
+        let ainda_vivo = vivo.try_wait().unwrap().is_none();
+        let _ = vivo.kill();
+        let _ = vivo.wait();
+        assert!(foi_cancelado(&erro), "{erro}");
+        assert!(ainda_vivo, "cancelar não pode encerrar o programa aberto");
+        assert_eq!(hash_da_pasta(&d.programa), antes);
+        continua_a_antiga(&d);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // D6: atalho ou registro que falham depois da troca viram aviso (com o que faltou e como resolver); a versão nova fica
+    #[test]
+    fn falha_no_atalho_ou_no_registro_vira_aviso_e_a_nova_fica() {
+        let (d, base) = instalada_antes("aviso-atalho");
+        let origem = pasta_do_zip(&base, true);
+        simular(0, false);
+        // a "pasta" do menu Iniciar é um arquivo: o atalho não tem onde ficar
+        fs::write(&d.menu, b"nao e pasta").unwrap();
+        let avisos = instalar_com(&d, &origem, &[], &mut Registro(None), &()).unwrap();
+        assert!(avisos.iter().any(|a| a.contains("menu Iniciar") && a.contains("rode de novo")), "{avisos:?}");
+        continua_a_nova(&d);
+        assert_eq!(ler_texto(HKCU, &d.chave, "DisplayVersion").as_deref(), Some(VERSAO));
+        apagar_chave_de_teste(&d);
+        let _ = fs::remove_dir_all(base);
+
+        let (mut d, base) = instalada_antes("aviso-registro");
+        let origem = pasta_do_zip(&base, true);
+        // nome de chave com mais de 255 letras: o Windows recusa criar
+        d.chave = format!(r"Software\GizLivreTeste\{}", "x".repeat(300));
+        let avisos = instalar_com(&d, &origem, &[], &mut Registro(None), &()).unwrap();
+        assert_eq!(avisos, vec![AVISO_REGISTRO.to_string()]);
+        assert!(AVISO_REGISTRO.contains("Aplicativos instalados") && AVISO_REGISTRO.contains("rode de novo"));
+        continua_a_nova(&d);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // D2: o /SILENT (o Sobre) mostra a janela; o /VERYSILENT e o --instalar não
+    #[test]
+    fn so_o_silent_do_sobre_mostra_a_janela() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(mostra_janela_de_progresso(&a(&["/SILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES",
+            "/FORCECLOSEAPPLICATIONS", "/reabrir=1", "/LOG=x"])));
+        assert!(mostra_janela_de_progresso(&a(&["/silent"])));
+        assert!(!mostra_janela_de_progresso(&a(&["/VERYSILENT"])));
+        assert!(!mostra_janela_de_progresso(&a(&["/SILENT", "/VERYSILENT"])));
+        assert!(!mostra_janela_de_progresso(&a(&["--instalar"])));
+        assert!(!mostra_janela_de_progresso(&a(&["--instalar", "/LOG=x"])));
+        assert!(!mostra_janela_de_progresso(&a(&["/S"])));
+        assert!(!mostra_janela_de_progresso(&a(&[])));
+    }
+
+    // complemento da gestão ao D2: o winget instala sem janela. Lê os manifestos de verdade (installer/winget) e
+    // confere que as opções de cada um (Silent e SilentWithProgress) não abrem a janela de progresso
+    #[test]
+    fn o_winget_nao_ganha_janela() {
+        fn achar(p: &Path, saida: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(p).unwrap().flatten() {
+                let c = e.path();
+                if c.is_dir() { achar(&c, saida); }
+                else if c.file_name().unwrap().to_string_lossy().ends_with(".installer.yaml") { saida.push(c); }
+            }
+        }
+        let raiz = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("installer").join("winget");
+        let mut manifestos = vec![];
+        achar(&raiz, &mut manifestos);
+        assert!(!manifestos.is_empty(), "nenhum manifesto do winget em {}", raiz.display());
+        let mut conferidas = 0;
+        for m in &manifestos {
+            let texto = fs::read_to_string(m).unwrap();
+            let janela_propria = texto.contains("NestedInstallerType: exe");   // da 1.16 em diante (antes, o Inno)
+            for linha in texto.lines() {
+                let l = linha.trim();
+                for chave in ["Silent:", "SilentWithProgress:"] {
+                    if let Some(v) = l.strip_prefix(chave) {
+                        let args: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+                        if janela_propria {
+                            assert!(!mostra_janela_de_progresso(&args), "{} {chave} {v} abriria a janela", m.display());
+                            conferidas += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(conferidas >= 2, "nenhuma opção conferida");
     }
 }

@@ -1,5 +1,6 @@
 # Giz Livre — © 2026 Heraldo Antunes — Licença MIT (ver LICENSE)
 """Regressões HTTP e proteção do exportador, somente com stdlib e dados temporários."""
+import contextlib
 import http.client
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -485,6 +487,14 @@ class AgenteTests(unittest.TestCase):
         code, r = self.agente("quadros", "POST", {"titulo": "x", "formato": ["a4"]})
         self.assertEqual(code, 400, r)
         self.assertEqual(self.itens(bid, {"tipo": "texto", "texto": "Oi"})[0], 200)   # o servidor segue no ar
+
+    def test_andamento_da_atualizacao_e_cancelar_sem_nada_em_curso(self):
+        # F8: a barra do Sobre lê o andamento; sem atualização em curso, ele diz "parado" e o Cancelar não faz nada
+        code, r = self.pagina("/api/atualizacao/progresso")
+        self.assertEqual((code, r.get("etapa")), (200, "parado"), r)
+        code, r = self.pagina("/api/atualizacao/cancelar", "POST", {})
+        self.assertEqual(code, 200, r)
+        self.assertFalse(r["ok"])
 
     def test_atualizar_recusa_com_quadro_aberto_em_outra_janela(self):
         self.ping("quadroDeOutraJanela", janela="outraJanela")
@@ -1414,7 +1424,7 @@ class AtualizacaoTests(unittest.TestCase):
         s = self.srv
         rel = self.release("v1.11.0")
 
-        def falso(url, limite, timeout=30, aceita=""):
+        def falso(url, limite, timeout=30, aceita="", **_):
             if url.endswith("SHA256SUMS.txt"):
                 return ("0" * 64 + "  Instalar-GizLivre-1.11.0.exe\n").encode()
             return b"instalador adulterado"
@@ -1434,7 +1444,7 @@ class AtualizacaoTests(unittest.TestCase):
         rel = self.release("v1.11.0")
         exe = b"instalador de verdade"
 
-        def falso(url, limite, timeout=30, aceita=""):
+        def falso(url, limite, timeout=30, aceita="", **_):
             if url.endswith("SHA256SUMS.txt"):
                 return (hashlib.sha256(exe).hexdigest() + "  Instalar-GizLivre-1.11.0.exe\n").encode()
             return exe
@@ -1470,7 +1480,7 @@ class AtualizacaoTests(unittest.TestCase):
         rel = {"tag_name": "v1.17.0", "body": "", "html_url": "https://github.com/HeraldoAntunes/giz-livre/releases/tag/v1.17.0",
                "assets": [{"name": n, "browser_download_url": base + n} for n in ("Instalar-GizLivre-1.17.0.zip", "SHA256SUMS.txt")]}
 
-        def falso(url, limite, timeout=30, aceita=""):
+        def falso(url, limite, timeout=30, aceita="", **_):
             if url.endswith("SHA256SUMS.txt"):
                 return (hashlib.sha256(pacote).hexdigest() + "  Instalar-GizLivre-1.17.0.zip\n").encode()
             return pacote
@@ -4436,6 +4446,152 @@ class PastaDoPacoteTests(unittest.TestCase):
         self.assertEqual(n("Disciplina antiga"), "Disciplina antiga")
         self.assertEqual(n(None), "")
         self.assertTrue(self.s.pasta_dentro("A/B", "A") and not self.s.pasta_dentro("AB", "A") and not self.s.pasta_dentro("A", ""))
+
+
+
+class AtualizacaoComAndamentoTests(unittest.TestCase):
+    """F8 (01/12/2026): o download em blocos com o andamento, o Cancelar antes do instalador e as etapas na ordem."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("servidor_atu_f8", ROOT / "server.py")
+        cls.srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.srv)
+
+    def setUp(self):
+        pasta = tempfile.TemporaryDirectory(prefix="giz-atu-f8-", ignore_cleanup_errors=True)
+        self.addCleanup(pasta.cleanup)
+        self.tmp = Path(pasta.name)
+        tempdir = patch.object(tempfile, "tempdir", pasta.name)
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
+
+    def abridor(self, corpo: bytes, tamanho=True):
+        """Um urllib falso: responde `corpo`, com ou sem Content-Length."""
+        import io
+
+        class Resposta(io.BytesIO):
+            headers = {"Content-Length": str(len(corpo))} if tamanho else {}
+
+        class Abridor:
+            def open(self, pedido, timeout=0):
+                return Resposta(corpo)
+        return patch("urllib.request.build_opener", return_value=Abridor())
+
+    def test_baixa_em_blocos_contando_ate_o_total(self):
+        corpo = bytes(range(256)) * 4000   # ~1 MB: 4 blocos de 256 KB
+        vistos = []
+        with self.abridor(corpo):
+            dados = self.srv.baixar_https("https://github.com/x/y.zip", 2_000_000, progresso=lambda n, t: vistos.append((n, t)))
+        self.assertEqual(dados, corpo)
+        self.assertGreaterEqual(len(vistos), 4)
+        self.assertEqual(vistos[-1], (len(corpo), len(corpo)))
+        self.assertTrue(all(a[0] < b[0] for a, b in zip(vistos, vistos[1:])))
+        vistos.clear()
+        with self.abridor(corpo, tamanho=False):   # o GitHub não disse o tamanho: total None, sem % inventado
+            self.srv.baixar_https("https://github.com/x/y.zip", 2_000_000, progresso=lambda n, t: vistos.append((n, t)))
+        self.assertTrue(vistos and all(t is None for _, t in vistos))
+        with self.abridor(corpo), self.assertRaises(ValueError):
+            self.srv.baixar_https("https://github.com/x/y.zip", 1000)   # maior que o limite: recusa antes de baixar
+
+    def test_cancelar_no_meio_do_download_para_sem_baixar_o_resto(self):
+        corpo = b"x" * (2 << 20)
+        vistos = []
+        with self.abridor(corpo), self.assertRaises(self.srv.AtualizacaoCancelada):
+            self.srv.baixar_https("https://github.com/x/y.zip", 5_000_000, progresso=lambda n, t: vistos.append(n),
+                                  cancelado=lambda: len(vistos) >= 2)
+        self.assertEqual(len(vistos), 2)
+
+    def pacote(self, versao="1.99.0"):
+        import io
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            z.writestr(f"GizLivre-{versao}/GizLivre.exe", b"exe" * 1000)
+            z.writestr(f"GizLivre-{versao}/instalar.txt", "marca")
+            for i in range(5):
+                z.writestr(f"GizLivre-{versao}/python/arq{i}.bin", bytes([i]) * 50000)
+        return b.getvalue()
+
+    def preparar(self, pacote, versao="1.99.0"):
+        import hashlib
+        s = self.srv
+        base = f"https://github.com/HeraldoAntunes/giz-livre/releases/download/v{versao}/"
+        rel = {"tag_name": "v" + versao, "body": "", "html_url": "https://github.com/HeraldoAntunes/giz-livre/releases/tag/v" + versao,
+               "assets": [{"name": n, "browser_download_url": base + n} for n in (f"Instalar-GizLivre-{versao}.zip", "SHA256SUMS.txt")]}
+
+        def falso(url, limite, timeout=30, aceita="", progresso=None, cancelado=None):
+            if url.endswith("SHA256SUMS.txt"):
+                return (hashlib.sha256(pacote).hexdigest() + f"  Instalar-GizLivre-{versao}.zip\n").encode()
+            for n in (len(pacote) // 3, 2 * len(pacote) // 3, len(pacote)):
+                if cancelado and cancelado():
+                    raise s.AtualizacaoCancelada()
+                if progresso:
+                    progresso(n, len(pacote))
+            return pacote
+        real = s.info_atualizacao
+        return [patch.object(s, "DADOS", self.tmp / "Giz Livre" / "quadros"), patch.object(s, "VERSAO", "1.21.1"),
+                patch.object(s, "JANELA_PROPRIA", True), patch.object(s, "pode_instalar_sozinho", return_value=True),
+                patch.object(s, "info_atualizacao", side_effect=lambda: real(rel)), patch.object(s, "baixar_https", side_effect=falso),
+                patch.object(s, "esperar_janela_do_instalador", return_value=True)]
+
+    def sobras(self):
+        return [p.name for p in self.tmp.iterdir() if p.name.startswith("gizlivre-atualizacao-")]
+
+    def test_etapas_na_ordem_e_o_instalador_so_depois_de_tudo(self):
+        s = self.srv
+        etapas = []
+        with contextlib.ExitStack() as pilha:
+            for c in self.preparar(self.pacote()):
+                pilha.enter_context(c)
+            roda = pilha.enter_context(patch.object(s.subprocess, "Popen"))
+            r = s.instalar_atualizacao(lambda e, **x: etapas.append((e, x.get("feito"), x.get("total"))))
+        nomes = [e for e, *_ in etapas]
+        self.assertEqual(sorted(set(nomes), key=nomes.index), ["procurando", "baixando", "conferindo", "preparando", "abrindo"])
+        baixou = [(f, t) for e, f, t in etapas if e == "baixando" and f]
+        self.assertEqual(baixou[-1][0], baixou[-1][1])   # o download chega a 100%
+        preparou = [(f, t) for e, f, t in etapas if e == "preparando" and f]
+        self.assertEqual(preparou[-1][0], preparou[-1][1])
+        self.assertTrue(r["janela"])
+        self.assertIn("/SILENT", roda.call_args[0][0])   # o /SILENT mostra a janela de progresso (D2)
+        self.assertNotIn("/VERYSILENT", roda.call_args[0][0])
+
+    def test_cancelar_antes_do_instalador_nao_roda_nada_e_nao_deixa_pasta(self):
+        s = self.srv
+        for parar_em in ("baixando", "preparando"):
+            with self.subTest(parar_em=parar_em):
+                visto = []
+                with contextlib.ExitStack() as pilha:
+                    for c in self.preparar(self.pacote()):
+                        pilha.enter_context(c)
+                    roda = pilha.enter_context(patch.object(s.subprocess, "Popen"))
+                    with self.assertRaises(s.AtualizacaoCancelada):
+                        s.instalar_atualizacao(lambda e, **x: visto.append(e), cancelado=lambda: parar_em in visto)
+                    roda.assert_not_called()
+                self.assertEqual(self.sobras(), [])   # a pasta da %TEMP% saiu
+
+    def test_soma_errada_nao_roda_o_instalador_nem_deixa_pasta(self):
+        s = self.srv
+        pacote = self.pacote()
+        with contextlib.ExitStack() as pilha:
+            for c in self.preparar(pacote):
+                pilha.enter_context(c)
+            real = s.baixar_https
+            pilha.enter_context(patch.object(s, "baixar_https", side_effect=lambda url, *a, **k:
+                                             (b"0" * 64 + b"  Instalar-GizLivre-1.99.0.zip\n") if url.endswith("SUMS.txt") else real(url, *a, **k)))
+            roda = pilha.enter_context(patch.object(s.subprocess, "Popen"))
+            with self.assertRaises(ValueError) as e:
+                s.instalar_atualizacao()
+            self.assertIn("não confere", str(e.exception))
+            roda.assert_not_called()
+        self.assertEqual(self.sobras(), [])
+
+    def test_sem_a_janela_do_instalador_segue_como_antes(self):
+        # o instalador saiu antes de mostrar a janela (ou é de uma versão sem ela): o Sobre não espera à toa
+        class Saiu:
+            def poll(self):
+                return 0
+        inicio = time.monotonic()
+        self.assertFalse(self.srv.esperar_janela_do_instalador(Saiu(), espera_s=5))
+        self.assertLess(time.monotonic() - inicio, 2)
 
 
 if __name__ == "__main__":

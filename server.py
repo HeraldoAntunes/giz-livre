@@ -72,7 +72,7 @@ def pasta_dados_padrao() -> Path:
 
 DADOS = pasta_dados_padrao()
 LIXEIRA = DADOS / "lixeira"
-VERSAO = "1.21.1"
+VERSAO = "1.22.0"
 # nomes reservados do Windows (CON, NUL, COM1...) não viram nome de arquivo; \Z e não $, que aceita uma quebra de linha no fim
 ID_OK = re.compile(r"^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\Z)[A-Za-z0-9_-]{1,64}\Z", re.IGNORECASE)
 # arquivo da lixeira: <id>_<AAAAMMDD-HHMMSS>[-n] (o DELETE dá esse nome); barra e ponto nunca passam
@@ -964,6 +964,28 @@ class Handler(SimpleHTTPRequestHandler):
                 except OSError:
                     pass
 
+    def _atualizar_em_segundo_plano(self):
+        """F8: baixa, confere e abre o instalador fora do pedido, contando cada passo em ATUALIZACAO (a barra do Sobre).
+        Com o instalador na tela, o programa sai (o instalador fecha a lousa e abre a versão nova)."""
+        try:
+            r = instalar_atualizacao(andamento_atualizacao, CANCELAR_ATUALIZACAO.is_set)
+            andamento_atualizacao("instalador", versao=r["versao"], log=r["log"], janela=r["janela"])
+            # o tempo de a página ler o "instalador" e mostrar "Instalando"; o instalador fecha o programa depois
+            threading.Timer(3.0, self.server.shutdown).start()
+        except AtualizacaoCancelada:
+            andamento_atualizacao("cancelado")
+        except ValueError as e:
+            andamento_atualizacao("erro", erro=str(e))
+        except OSError as e:   # sem internet, GitHub fora do ar ou demora
+            registrar(e)
+            andamento_atualizacao("erro", erro="Não deu para falar com o GitHub agora. Confira a internet e tente de novo.")
+        except Exception as e:
+            registrar(e)
+            andamento_atualizacao("erro", erro="Não deu para atualizar agora. Tente de novo pelo Sobre.")
+        finally:
+            CANCELAR_ATUALIZACAO.clear()
+            TRAVA_ATUALIZACAO.release()
+
     def _json(self, obj, status=200):
         corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1383,6 +1405,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._escrita_ok():
                 return
             return self._enviar_pacote()
+        if rota == "/api/atualizacao/progresso":   # F8: a barra do Sobre (só a etapa e números)
+            return self._json(dict(ATUALIZACAO))
         if rota == "/api/pptx/progresso":   # andamento da conversão (só números; nada do conteúdo)
             c = dict(CONVERSAO)
             if not c:
@@ -1733,9 +1757,15 @@ class Handler(SimpleHTTPRequestHandler):
                 # P67: a página ficou sem resposta e voltou (rede do Windows, ex.: sem portas livres)
                 diario(f"a página ficou sem resposta do programa em {falhas} aviso(s) seguidos e voltou a falar")
             return self._json({"ok": True})
+        if rota == "/api/atualizacao/cancelar":   # F8: vale até o instalador começar
+            if ATUALIZACAO.get("etapa") in ("procurando", "baixando", "conferindo", "preparando"):
+                CANCELAR_ATUALIZACAO.set()
+                return self._json({"ok": True})
+            return self._json({"ok": False, "etapa": ATUALIZACAO.get("etapa")})
         if rota in ("/api/atualizacao/verificar", "/api/atualizacao/instalar"):
             if not TRAVA_ATUALIZACAO.acquire(blocking=False):
                 return self._json({"erro": "já há uma verificação de atualização em andamento"}, 429)
+            segue_em_segundo_plano = False
             try:
                 if rota.endswith("verificar"):
                     return self._json(resposta_publica(info_atualizacao()))
@@ -1749,17 +1779,20 @@ class Handler(SimpleHTTPRequestHandler):
                 if quadros_abertos() - {aqui}:
                     return self._json({"erro": "Há um quadro aberto em outra janela do Giz Livre. Volte à galeria nela "
                                                "(ou feche-a) e tente de novo."}, 409)
-                r = instalar_atualizacao()
-                self._json(r)
-                threading.Timer(1.5, self.server.shutdown).start()   # o instalador fecha o programa e abre de novo
-                return
+                # F8: o trabalho segue numa thread e a página acompanha por /api/atualizacao/progresso
+                CANCELAR_ATUALIZACAO.clear()
+                andamento_atualizacao("procurando")
+                threading.Thread(target=self._atualizar_em_segundo_plano, daemon=True).start()
+                segue_em_segundo_plano = True
+                return self._json({"ok": True, "comecou": True})
             except ValueError as e:
                 return self._json({"erro": str(e)}, 400)
             except OSError as e:   # sem internet, GitHub fora do ar ou demora
                 registrar(e)
                 return self._json({"erro": "Não deu para falar com o GitHub agora. Confira a internet e tente de novo."}, 502)
             finally:
-                TRAVA_ATUALIZACAO.release()
+                if not segue_em_segundo_plano:
+                    TRAVA_ATUALIZACAO.release()
         if rota == "/api/pacote":
             return self._receber_pacote()
         if rota == "/api/abrir-pasta":
@@ -4553,6 +4586,21 @@ RELEASES_API = "https://api.github.com/repos/HeraldoAntunes/giz-livre/releases/l
 HOSTS_ATUALIZACAO = {"api.github.com", "github.com", "objects.githubusercontent.com",
                      "release-assets.githubusercontent.com"}
 TRAVA_ATUALIZACAO = threading.Lock()
+# F8 (01/12/2026): o andamento da atualização, para a barra do Sobre (GET /api/atualizacao/progresso). Só números e a
+# etapa; o Cancelar (POST /api/atualizacao/cancelar) vale até o instalador começar.
+ATUALIZACAO = {"etapa": "parado"}
+CANCELAR_ATUALIZACAO = threading.Event()
+# a janela de progresso do instalador (janela/src/instalando.rs): o Sobre só fecha a lousa quando ela está na tela
+CLASSE_JANELA_INSTALADOR = "GizLivreInstalacao"
+
+
+class AtualizacaoCancelada(Exception):
+    pass
+
+
+def andamento_atualizacao(etapa: str, **extra) -> None:
+    ATUALIZACAO.clear()
+    ATUALIZACAO.update({"etapa": etapa, **extra})
 
 
 def versao_tupla(v: str):
@@ -4565,7 +4613,10 @@ def endereco_permitido(url: str) -> bool:
     return p.scheme == "https" and p.hostname in HOSTS_ATUALIZACAO and not p.username and p.port in (None, 443)
 
 
-def baixar_https(url: str, limite: int, timeout: int = 30, aceita: str = "application/octet-stream") -> bytes:
+def baixar_https(url: str, limite: int, timeout: int = 30, aceita: str = "application/octet-stream",
+                 progresso=None, cancelado=None) -> bytes:
+    """Baixa em blocos de 256 KB: `progresso(baixados, total)` a cada bloco (total None se o GitHub não disser o
+    tamanho) e `cancelado()` consultado entre os blocos (F8)."""
     import urllib.request
 
     class SoGitHub(urllib.request.HTTPRedirectHandler):
@@ -4578,10 +4629,26 @@ def baixar_https(url: str, limite: int, timeout: int = 30, aceita: str = "applic
         raise ValueError("endereço fora do GitHub recusado")
     pedido = urllib.request.Request(url, headers={"User-Agent": f"GizLivre/{VERSAO}", "Accept": aceita})
     with urllib.request.build_opener(SoGitHub).open(pedido, timeout=timeout) as r:
-        dados = r.read(limite + 1)
-    if len(dados) > limite:
-        raise ValueError("arquivo maior que o esperado; nada foi baixado")
-    return dados
+        try:
+            total = int(r.headers.get("Content-Length") or 0) or None
+        except (TypeError, ValueError):
+            total = None
+        if total and total > limite:
+            raise ValueError("arquivo maior que o esperado; nada foi baixado")
+        partes, n = [], 0
+        while True:
+            if cancelado and cancelado():
+                raise AtualizacaoCancelada()
+            bloco = r.read(256 * 1024)
+            if not bloco:
+                break
+            n += len(bloco)
+            if n > limite:
+                raise ValueError("arquivo maior que o esperado; nada foi baixado")
+            partes.append(bloco)
+            if progresso:
+                progresso(n, total)
+    return b"".join(partes)
 
 
 def pode_instalar_sozinho() -> bool:
@@ -4629,21 +4696,41 @@ def soma_esperada(somas: str, nome: str) -> str:
     raise ValueError("o SHA256SUMS.txt da versão não traz o instalador; nada foi instalado")
 
 
-def instalar_atualizacao() -> dict:
+def instalar_atualizacao(andamento=None, cancelado=None) -> dict:
+    """Baixa, confere, prepara e roda o instalador da versão nova. `andamento(etapa, **números)` recebe cada passo (a
+    barra do Sobre, F8); `cancelado()` para tudo antes de o instalador começar (AtualizacaoCancelada), sem deixar
+    nada para trás."""
+    andamento = andamento or (lambda etapa, **_: None)
+    cancelado = cancelado or (lambda: False)
+    andamento("procurando")
     info = info_atualizacao()
     if not info["pode_instalar"]:
         raise ValueError("esta cópia do Giz Livre não se atualiza sozinha; use a página de downloads")
     nome, url = info["_instalador"]
+    versao = info["ultima"]
     esperado = soma_esperada(baixar_https(info["_somas"], 100_000).decode("utf-8", "replace"), nome)
-    dados = baixar_https(url, 200_000_000, 180)
+    andamento("baixando", versao=versao, feito=0, total=None)
+    dados = baixar_https(url, 200_000_000, 180, progresso=lambda n, total: andamento("baixando", versao=versao, feito=n, total=total),
+                         cancelado=cancelado)
+    andamento("conferindo", versao=versao)
     if hashlib.sha256(dados).hexdigest() != esperado:
         raise ValueError("o arquivo baixado não confere com o SHA-256 publicado; nada foi instalado")
+    if cancelado():
+        raise AtualizacaoCancelada()
     pasta = Path(tempfile.mkdtemp(prefix="gizlivre-atualizacao-"))
-    if nome.endswith(".zip"):
-        exe = extrair_instalador(dados, pasta)
-    else:
-        exe = pasta / nome
-        exe.write_bytes(dados)
+    try:
+        if nome.endswith(".zip"):
+            andamento("preparando", versao=versao, feito=0, total=None)
+            exe = extrair_instalador(dados, pasta, progresso=lambda n, total: andamento("preparando", versao=versao, feito=n, total=total),
+                                     cancelado=cancelado)
+        else:
+            exe = pasta / nome
+            exe.write_bytes(dados)
+        if cancelado():
+            raise AtualizacaoCancelada()
+    except BaseException:
+        shutil.rmtree(pasta, ignore_errors=True)   # cancelado ou falhou: nada fica na %TEMP%
+        raise
     # registro do instalador ao lado da pasta dos quadros (Documentos\Giz Livre): se a instalação não terminar, fica o
     # rastro do que aconteceu (no notebook do professor, em 22/10/2026, ela parou em "Instalando" sem deixar pista)
     log = DADOS.parent / "atualizacao.log"
@@ -4654,16 +4741,40 @@ def instalar_atualizacao() -> dict:
     # /reabrir=1: o instalador abre o Giz Livre de novo no fim (seção [Code] do lousa.iss)
     # /FORCECLOSEAPPLICATIONS: este programa ainda está aberto quando o instalador começa; sem isso, o modo silencioso
     # cancela a instalação ao não conseguir fechá-lo
-    subprocess.Popen([str(exe), "/SILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES", "/FORCECLOSEAPPLICATIONS",
-                      "/reabrir=1", f"/LOG={log}"],
-                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                     close_fds=True)
-    return {"ok": True, "versao": info["ultima"], "log": str(log)}
+    andamento("abrindo", versao=versao)
+    # /SILENT: desde a 1.22 (F8), o instalador mostra a janela de progresso dele (o /VERYSILENT seria sem janela)
+    proc = subprocess.Popen([str(exe), "/SILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES", "/FORCECLOSEAPPLICATIONS",
+                             "/reabrir=1", f"/LOG={log}"],
+                            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                            close_fds=True)
+    # a lousa só fecha quando a janela do instalador já está na tela: entre uma e outra não fica instante vazio
+    janela = esperar_janela_do_instalador(proc)
+    return {"ok": True, "versao": versao, "log": str(log), "janela": janela}
 
 
-def extrair_instalador(dados: bytes, pasta: Path) -> Path:
+def esperar_janela_do_instalador(proc, espera_s: float = 10.0) -> bool:
+    """Espera a janela de progresso do instalador (classe GizLivreInstalacao) aparecer. Devolve False se ela não veio
+    no prazo, ou se o instalador saiu antes (aí o Sobre segue como antes do F8)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    achar = ctypes.windll.user32.FindWindowW
+    fim = time.monotonic() + espera_s
+    while time.monotonic() < fim:
+        if achar(CLASSE_JANELA_INSTALADOR, None):
+            return True
+        try:
+            if proc.poll() is not None:
+                return False
+        except Exception:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def extrair_instalador(dados: bytes, pasta: Path, progresso=None, cancelado=None) -> Path:
     """Abre o zip de instalação (já conferido pelo SHA-256) em `pasta` e devolve o GizLivre.exe da pasta de dentro.
-    Recusa caminho que sai da pasta e zip grande demais."""
+    Recusa caminho que sai da pasta e zip grande demais. `progresso(bytes, total)` a cada arquivo (F8)."""
     import io
     raiz = pasta.resolve()
     raiz.mkdir(parents=True, exist_ok=True)
@@ -4675,7 +4786,14 @@ def extrair_instalador(dados: bytes, pasta: Path) -> Path:
             alvo = (raiz / i.filename).resolve()
             if alvo != raiz and raiz not in alvo.parents:
                 raise ValueError("o zip da versão nova tem um caminho inválido; nada foi instalado")
-        z.extractall(raiz)
+        total, feito = sum(i.file_size for i in infos), 0
+        for i in infos:
+            if cancelado and cancelado():
+                raise AtualizacaoCancelada()
+            z.extract(i, raiz)
+            feito += i.file_size
+            if progresso:
+                progresso(feito, total)
     exes = sorted(raiz.glob("*/GizLivre.exe")) or sorted(raiz.glob("GizLivre.exe"))
     if not exes:
         raise ValueError("o zip da versão nova não traz o GizLivre.exe; nada foi instalado")

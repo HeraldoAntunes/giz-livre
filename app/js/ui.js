@@ -178,19 +178,53 @@ function ligarAtualizacao(d, antes, quadroAqui = null) {
       ${j.pode_instalar ? '' : '<small>Na versão portátil, baixe o zip novo e troque a pasta; os quadros ficam na pasta quadros.</small>'}`;
     const bi = saida.querySelector('[data-inst]');
     if (!bi) return;
+    // F8: a barra do andamento (baixar com % e MB, conferir, preparar) e o Cancelar, que vale até o instalador
+    // começar. A lousa só fecha quando a janela do instalador já está na tela (etapa "instalador").
+    const mb = n => (n / 1048576).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const TEXTOS = { procurando: 'Procurando a versão nova…', conferindo: 'Conferindo o arquivo baixado…',
+      abrindo: 'Abrindo o instalador…' };
     bi.onclick = async () => {
       bi.disabled = true;
-      saida.querySelector('.sb-acoes').insertAdjacentHTML('afterend', '<p class="sb-espera">Salvando o quadro, baixando e conferindo o arquivo… pode levar um minuto.</p>');
+      saida.querySelector('.sb-andamento')?.remove();
+      saida.querySelector('.sb-erro')?.remove();
+      saida.querySelector('.sb-acoes').insertAdjacentHTML('afterend', `<div class="sb-andamento">
+        <p class="sb-espera" data-texto>Salvando o quadro aberto…</p>
+        <div class="sb-barra" role="progressbar" aria-label="Andamento da atualização" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+        <button class="btn" data-cancelar hidden>Cancelar</button></div>`);
+      const caixa = saida.querySelector('.sb-andamento'), txt = caixa.querySelector('[data-texto]'),
+        barra = caixa.querySelector('.sb-barra'), cheio = barra.firstElementChild, bc = caixa.querySelector('[data-cancelar]');
+      const desistir = msg => { caixa.remove(); bi.disabled = false; if (msg) saida.insertAdjacentHTML('beforeend', msg); };
+      bc.onclick = async () => { bc.disabled = true; txt.textContent = 'Cancelando…'; try { await pede('/api/atualizacao/cancelar'); } catch { /* segue */ } };
       try {
         if (antes && (await antes()) === false) throw new Error('Não consegui salvar o quadro aberto, então a atualização não começou. Veja o aviso de salvamento no quadro e tente de novo.');
-        const r = await pede('/api/atualizacao/instalar', { quadro: quadroAqui });
-        saida.innerHTML = `<b class="sb-ok">Instalando a versão ${esc(r.versao)}.</b> O Giz Livre vai fechar e abrir de novo sozinho; os quadros ficam como estão.`;
-        setTimeout(() => window.close(), 2500);
-        acompanhar(r.versao, r.log);
+        await pede('/api/atualizacao/instalar', { quadro: quadroAqui });
+        bc.hidden = false;
+        for (;;) {
+          await new Promise(ok => setTimeout(ok, 250));
+          let a;
+          try { a = await (await wfetch('/api/atualizacao/progresso', { cache: 'no-store' })).json(); } catch { continue; }
+          if (a.etapa === 'instalador') {
+            saida.innerHTML = `<b class="sb-ok">Instalando a versão ${esc(a.versao)}.</b> O Giz Livre vai fechar e abrir de novo sozinho; os quadros ficam como estão.`;
+            setTimeout(() => window.close(), a.janela ? 300 : 2500);
+            acompanhar(a.versao, a.log);
+            return;
+          }
+          if (a.etapa === 'cancelado') return desistir('<p class="sb-espera">Atualização cancelada. Nada foi mudado.</p>');
+          if (a.etapa === 'erro') return desistir(`<p class="sb-erro">${esc(a.erro || 'Não deu para atualizar agora.')}</p>`);
+          const conta = (a.etapa === 'baixando' || a.etapa === 'preparando') && a.total > 0;
+          const pct = conta ? Math.min(100, Math.floor(100 * a.feito / a.total)) : null;
+          if (!bc.disabled) {
+            txt.textContent = a.etapa === 'baixando'
+              ? (conta ? `Baixando a versão ${a.versao}… ${mb(a.feito)} de ${mb(a.total)} MB (${pct}%)` : `Baixando a versão ${a.versao}… ${mb(a.feito || 0)} MB`)
+              : a.etapa === 'preparando' ? `Preparando a instalação…${conta ? ` ${pct}%` : ''}` : (TEXTOS[a.etapa] || 'Aguarde…');
+          }
+          // a barra cheia só onde há número de verdade; no resto, ela passa sem fim conhecido
+          barra.classList.toggle('sem-fim', pct === null);
+          if (pct !== null) { cheio.style.width = pct + '%'; barra.setAttribute('aria-valuenow', String(pct)); } else barra.removeAttribute('aria-valuenow');
+          bc.hidden = a.etapa === 'abrindo';
+        }
       } catch (e) {
-        saida.querySelector('.sb-espera')?.remove();
-        bi.disabled = false;
-        saida.insertAdjacentHTML('beforeend', `<p class="sb-erro">${esc(e.message)}</p>`);
+        desistir(`<p class="sb-erro">${esc(e.message)}</p>`);
       }
     };
   };

@@ -81,7 +81,7 @@ o que tem dentro (na **Lixeira**, **Restaurar a pasta** devolve tudo ao mesmo lu
 | Lupa | `Z` ou o botão de lupa (no modo normal e na apresentação): toque onde quer ampliar. Ao lado aparecem **− 3x +** para escolher quanto amplia (de 1,5x a 8x; também `+` e `−`, ou a roda do mouse); depois de ampliado, **+** amplia mais. O último nível fica guardado |
 | Avisos de desfazer e apagar | o `Ctrl+Z` e o `Backspace` sem seleção não mostram mais "Desfeito" nem "Último item apagado". Para ligar: menu `…` → **Avisos de desfazer e apagar**: desligado (padrão), curto (1 s) ou normal (5 s, com Refazer) |
 | Mensagens somem rápido ou devagar demais | as mensagens ficam 3 s, ou 5 s quando têm um botão (Desfazer, Abrir); erros e avisos que pedem ação ficam até você tocar, com uma faixa vermelha. Menu `…` → **Tempo dos avisos**: curto, normal (padrão) ou longo |
-| Apresentar | botão **Apresentar**: setas ou passador mudam de slide; `B` = página em branco; `Esc` sai. Na mini-bandeja: cor, espessura (bolinha com anel tracejado; `[` e `]` também mudam), formas (linha, seta, retângulo, elipse, triângulo: a forma continua ativa para desenhar várias setas seguidas; toque numa caneta para voltar a escrever), "tinta vira forma" (desligado = desenho livre) e lupa |
+| Apresentar | botão **Apresentar**: setas ou passador mudam de slide; `B` = página em branco; `Esc` sai. Na mini-bandeja: cor, espessura (bolinha com anel tracejado; `[` e `]` também mudam), formas (linha, seta, retângulo, elipse, triângulo: a forma continua ativa para desenhar várias setas seguidas; toque numa caneta para voltar a escrever), "tinta vira forma" (desligado = desenho livre) e lupa. Para a barra não atrapalhar, o botão com a seta para baixo, no fim dela, ou `Tab` escondem a barra; a alça pequena embaixo, no meio, ou `Tab` trazem de volta. A escolha fica guardada |
 | Esconder as barras | `Tab` (modo aula); para voltar, `Tab` de novo ou o botão **Mostrar barras** no canto de baixo |
 | Limpar o quadro | tecla Del sem nada selecionado, lixeira da barra de cima ou menu `…`: pergunta se apaga só a página que está na tela (quadro com várias páginas), só o que foi escrito ou tudo, inclusive PDF |
 | PDF, imprimir, imagem | menu `…` → Exportar PDF / Imprimir / Exportar imagem |
@@ -131,6 +131,8 @@ a janela WebView2 também pode abrir conexão própria com a Microsoft.
 ## 7. Atualizar o Giz Livre
 No **Sobre** (galeria ou menu `…` do quadro), **Procurar versão nova**. Se houver, **Baixar e instalar**: o programa baixa o
 zip de instalação do GitHub, confere o SHA-256, extrai, instala por cima e abre de novo. Os quadros ficam como estão.
+Uma barra mostra o download (quantos MB já vieram e o %). Depois, uma janela mostra cada etapa da instalação até a
+lousa abrir de novo. Dá para cancelar enquanto baixa ou copia os arquivos; nada muda na versão que já está instalada.
 Quem está na 1.15 ou anterior instala a janela própria à mão uma vez: extraia o zip inteiro e abra o `GizLivre.exe`.
 Depois, o Sobre da janela própria reconhece o zip. Na versão portátil, guarde a pasta `quadros`, extraia o pacote
 novo inteiro e leve os quadros para a nova pasta; preserve os arquivos antigos até conferir a abertura.

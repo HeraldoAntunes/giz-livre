@@ -3028,7 +3028,7 @@ function onKey(e) {
   else if (k === 'b' || e.key === '.') { e.preventDefault(); telaPreta(); }
   else if (present && k === 'n') addBlankAfter();
   else if (e.key === 'Escape') { if (present) { if (!fecharCamadaDeCima()) setPresent(false); } else if (zoomLens) fecharCamadaDeCima(); else { clearSel(); hidePop(); } }
-  else if (e.key === 'Tab') { e.preventDefault(); setClean(!document.getElementById('board').classList.contains('clean')); }
+  else if (e.key === 'Tab') { e.preventDefault(); if (present) ocultarBarraApres(!cfg.barraApresOculta); else setClean(!document.getElementById('board').classList.contains('clean')); }
   else if (PG.isPages(S.board) && ['PageDown', 'ArrowRight', 'ArrowDown'].includes(e.key) && (present || e.key === 'PageDown') && !sel.size) { e.preventDefault(); goToPage(curPage() + 1, present); }
   else if (PG.isPages(S.board) && ['PageUp', 'ArrowLeft', 'ArrowUp'].includes(e.key) && (present || e.key === 'PageUp') && !sel.size) { e.preventDefault(); goToPage(curPage() - 1, present); }
   // A3 (P68 item 3): Home e End vão à primeira e à última página de uma vez
@@ -3896,6 +3896,9 @@ function setPresent(on) {
     toggleNotasPanel(false);
     $('ppNotas').hidden = !temNotas();
     if (PG.isPages(S.board)) abrirJanelaNotas();   // antes da tela cheia, ainda no toque do professor (window.open)
+    // F9: a barra começa como o professor deixou na última apresentação; escondida, um aviso curto lembra como trazer
+    b.classList.toggle('barra-oculta', !!cfg.barraApresOculta);
+    if (cfg.barraApresOculta) toast('A barra está escondida: toque na alça embaixo ou aperte Tab', 'comum');
     // com o Esc preso na tela cheia (WebView2/Chromium), o Esc chega à página e fecha a camada de cima; segurar o Esc
     // ainda sai da tela cheia. Sem a trava (WebKitGTK), o fullscreenchange abaixo faz o mesmo papel
     document.documentElement.requestFullscreen?.().then(() => navigator.keyboard?.lock?.(['Escape'])).catch(() => {});
@@ -4461,6 +4464,14 @@ function presentShapePop(anchor, id) {
   }, 'above');
 }
 
+// F9 (pedido do professor, 10/12/2026): esconder a barra da apresentação, se ele quiser. Botão na própria barra, a
+// alça embaixo para trazer de volta (mouse, caneta ou dedo) e a tecla Tab; a escolha fica guardada para a próxima
+function ocultarBarraApres(on) {
+  cfg.barraApresOculta = !!on; saveCfg();
+  if (on) hidePop();   // um menu aberto pela barra ficaria solto na tela
+  $('board').classList.toggle('barra-oculta', present && !!on);
+  if (!on) syncPresentBar();
+}
 // modo aula: Tab esconde/mostra as barras (qualquer quadro)
 function setClean(on) {
   $('board').classList.toggle('clean', on);
@@ -4559,6 +4570,8 @@ function initPagesUI() {
   document.querySelectorAll('.lupactl [data-lupa]').forEach(x => x.onclick = () => mudarLupa(+x.dataset.lupa));
   $('ppInkShape').onclick = () => { cfg.inkShape = !cfg.inkShape; saveCfg(); syncToolbar(); toast(cfg.inkShape ? 'Tinta vira forma: ligado (traço quase reto vira reta)' : 'Tinta vira forma: desligado (desenho livre)'); };
   $('ppStrip').onclick = () => toggleZoomLens();
+  $('ppOcultar').onclick = () => ocultarBarraApres(true);
+  $('ppMostrar').onclick = () => ocultarBarraApres(false);
   // tocar de novo na bolinha da cor que já está ativa abre a espessura dela, logo acima (1.17.3, pedido do professor)
   document.querySelectorAll('#presentbar [data-pt]').forEach(x => x.onclick = () => {
     if (x.classList.contains('dot') && tool === x.dataset.pt) return espessuraDaCor(x, x.dataset.pt);

@@ -37,7 +37,9 @@ mkdirSync(DADOS);
 const PORTA = await portaLivre();
 const BASE = `http://127.0.0.1:${PORTA}`;
 let servidor, edge, ws, nCdp = 0, token;
-const pendentes = new Map(), errosConsole = [], pedidosInstalar = [];
+const pendentes = new Map(), errosConsole = [], pedidosInstalar = [], pedidosCancelar = [];
+// F8: o andamento que o servidor falso devolve a cada consulta da página (o teste troca conforme a cena)
+let andamento = { etapa: 'parado' };
 
 function cdp(method, params = {}) {
   const id = ++nCdp;
@@ -92,7 +94,9 @@ try {
       if (request.url.endsWith('/api/atualizacao/verificar'))
         corpo({ nova: true, atual: VERSAO, ultima: '99.0.0', pode_instalar: true,
           notas: 'Correção.\n- **Item de teste:** primeira linha\n  continuação\n- outro item', pagina: 'https://github.com/HeraldoAntunes/giz-livre/releases/latest' });
-      else if (request.url.endsWith('/api/atualizacao/instalar')) { pedidosInstalar.push(request.postData || ''); corpo({ versao: '99.0.0' }); }
+      else if (request.url.endsWith('/api/atualizacao/instalar')) { pedidosInstalar.push(request.postData || ''); corpo({ ok: true, comecou: true }); }
+      else if (request.url.endsWith('/api/atualizacao/cancelar')) { pedidosCancelar.push(1); andamento = { etapa: 'cancelado' }; corpo({ ok: true }); }
+      else if (request.url.includes('/api/atualizacao/progresso')) corpo(andamento);
       else cdp('Fetch.continueRequest', { requestId });
     }
   };
@@ -115,10 +119,38 @@ try {
   conferir('aparece a versão nova com o botão Baixar e instalar', !!await esperarAte(`!!document.querySelector('dialog[open] [data-inst]')`));
   const notas = await avaliar(`document.querySelector('dialog[open] .sb-notas')?.innerHTML || ''`);
   conferir('as notas aparecem formatadas, sem ** nem "- "', /<li><b>Item de teste:<\/b> primeira linha continuação<\/li>/.test(notas) && !notas.includes('**'), notas);
+  // F8, cena 1: o download com a barra, os MB e o %, e o Cancelar, que volta ao botão sem mexer em nada
+  const MB = 1048576;
+  andamento = { etapa: 'baixando', versao: '99.0.0', feito: 5 * MB, total: 16 * MB };
   await avaliar(`document.querySelector('dialog[open] [data-inst]').click()`);
+  const texto = await esperarAte(`document.querySelector('dialog[open] .sb-andamento [data-texto]')?.textContent.includes('MB') && document.querySelector('dialog[open] .sb-andamento [data-texto]').textContent`);
+  conferir('o download mostra os MB e o % (5,0 de 16,0 MB, 31%)', /5,0 de 16,0 MB \(31%\)/.test(texto || ''), texto);
+  const barra = await avaliar(`(() => { const b = document.querySelector('dialog[open] .sb-barra'); return b && { valor: b.getAttribute('aria-valuenow'), largura: b.firstElementChild.style.width, semFim: b.classList.contains('sem-fim') }; })()`);
+  conferir('a barra enche até o % do download', barra?.valor === '31' && barra.largura === '31%' && !barra.semFim, JSON.stringify(barra));
+  conferir('o Cancelar aparece no download', !!await esperarAte(`(() => { const b = document.querySelector('dialog[open] [data-cancelar]'); return b && !b.hidden; })()`));
+  andamento = { etapa: 'conferindo', versao: '99.0.0' };
+  const semFim = await esperarAte(`document.querySelector('dialog[open] .sb-barra')?.classList.contains('sem-fim') && document.querySelector('dialog[open] [data-texto]').textContent`);
+  conferir('ao conferir, a barra passa sem % inventado', /Conferindo/.test(semFim || '') && !/%/.test(semFim || ''), semFim);
+  await avaliar(`document.querySelector('dialog[open] [data-cancelar]').click()`);
+  const cancelado = await esperarAte(`(() => { const s = document.querySelector('dialog[open] .sb-atu'); return s && !s.querySelector('.sb-andamento') && s.innerText.includes('cancelada') && s.innerText; })()`);
+  conferir('Cancelar avisa que nada foi mudado e volta ao Baixar e instalar', /Nada foi mudado/.test(cancelado || '') && pedidosCancelar.length === 1
+    && await avaliar(`!document.querySelector('dialog[open] [data-inst]').disabled`), cancelado);
+  conferir('cancelar não fecha a janela', await avaliar('window.__fechou !== true'));
+
+  // F8, cena 2: até o fim. A lousa só fecha quando o instalador já está na tela (etapa "instalador")
+  andamento = { etapa: 'baixando', versao: '99.0.0', feito: 16 * MB, total: 16 * MB };
+  await avaliar(`document.querySelector('dialog[open] [data-inst]').click()`);
+  conferir('o download chega a 100%', !!await esperarAte(`document.querySelector('dialog[open] [data-texto]')?.textContent.includes('(100%)')`));
+  andamento = { etapa: 'preparando', versao: '99.0.0', feito: 30 * MB, total: 40 * MB };
+  conferir('preparar mostra o % da preparação', !!await esperarAte(`document.querySelector('dialog[open] [data-texto]')?.textContent === 'Preparando a instalação… 75%'`));
+  andamento = { etapa: 'abrindo', versao: '99.0.0' };
+  conferir('abrindo o instalador, o Cancelar some', !!await esperarAte(`document.querySelector('dialog[open] [data-texto]')?.textContent.startsWith('Abrindo o instalador') && document.querySelector('dialog[open] [data-cancelar]').hidden`));
+  await espera(600);
+  conferir('a lousa não fecha antes de o instalador estar na tela', await avaliar('window.__fechou !== true'));
+  andamento = { etapa: 'instalador', versao: '99.0.0', log: 'C:/x/atualizacao.log', janela: true };
   const fim = await esperarAte(`(() => { const s = document.querySelector('dialog[open] .sb-atu'); return s && (s.querySelector('.sb-ok, .sb-erro') ? s.innerText : ''); })()`);
   conferir('Baixar e instalar chega a "Instalando a versão", sem mensagem de erro', /Instalando a versão 99\.0\.0/.test(fim || '') && !/not defined|erro/i.test(fim || ''), fim);
-  conferir('o pedido de instalação saiu uma vez, levando o quadro aberto', pedidosInstalar.length === 1 && JSON.parse(pedidosInstalar[0] || '{}').quadro === ID,
+  conferir('os dois pedidos de instalação saíram levando o quadro aberto', pedidosInstalar.length === 2 && pedidosInstalar.every(p => JSON.parse(p || '{}').quadro === ID),
     JSON.stringify(pedidosInstalar));
   conferir('o programa tentou fechar a janela antiga', !!await esperarAte('window.__fechou === true', 5000));
   conferir('console sem erros', errosConsole.length === 0, errosConsole.join(' | '));

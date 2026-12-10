@@ -1,5 +1,22 @@
 # Histórico de versões
 
+## 1.22.0 (10/12/2026)
+Barra de progresso na instalação e barra da apresentação que se esconde.
+- **Instalação com andamento:** depois do OK da pergunta, uma janela mostra cada etapa até a lousa abrir: copiando os
+  arquivos (com o %), fechando o Giz Livre aberto (o quadro aberto é salvo antes), instalando e criando os atalhos.
+  Antes, a instalação trabalhava escondida e parecia que o clique não tinha feito nada. Dá para cancelar enquanto copia
+  ou espera o Giz fechar; nada muda na versão que já estava instalada. Se algo der errado, a janela diz o quê e oferece
+  abrir a versão que ficou.
+- **Atualizar pelo Sobre:** "Baixar e instalar" mostra o download com os MB e o %, depois "Conferindo o arquivo
+  baixado…", com Cancelar. A lousa só fecha quando a janela da instalação já está na tela, e ela fica até a versão nova
+  abrir: nenhum instante sem nada na tela. Quem atualiza a partir da 1.21 já vê a janela da instalação; a barra do
+  download aparece nas atualizações seguintes, porque é a página da versão instalada que baixa.
+- **Atalho que não foi criado:** se o atalho ou o registro em Aplicativos instalados falharem, a versão nova abre e um
+  aviso diz o que faltou e como resolver (antes aparecia "Não foi possível instalar").
+- **Esconder a barra da apresentação:** o botão com a seta para baixo, no fim da mini-bandeja, ou a tecla Tab escondem a
+  barra; uma alça pequena embaixo, no meio, traz de volta (mouse, caneta ou dedo), e o Tab também. A escolha fica
+  guardada para a próxima apresentação.
+
 ## 1.21.1 (01/12/2026)
 Pastas dentro de pastas e correções do retorno da 1.21.0.
 - **Pastas dentro de pastas:** na galeria, "Nova pasta" cria uma pasta dentro da que está aberta (até 5 níveis). O

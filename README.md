@@ -40,12 +40,12 @@ folhas técnicas, fórmulas e ferramentas de professor. Livre, gratuita e sem in
 
 ### Qual arquivo baixar?
 
-Versão atual: **1.21.1**.
+Versão atual: **1.22.0**.
 
 | Para quê | Baixar |
 |---|---|
-| **Instalar no computador (Windows)** | [**Instalar-GizLivre-1.21.1.zip**](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.21.1/Instalar-GizLivre-1.21.1.zip) |
-| Usar sem instalar (versão portátil, para pendrive) | [GizLivre-1.21.1-portatil.zip](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.21.1/GizLivre-1.21.1-portatil.zip) |
+| **Instalar no computador (Windows)** | [**Instalar-GizLivre-1.22.0.zip**](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.22.0/Instalar-GizLivre-1.22.0.zip) |
+| Usar sem instalar (versão portátil, para pendrive) | [GizLivre-1.22.0-portatil.zip](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.22.0/GizLivre-1.22.0-portatil.zip) |
 | Linux (Ubuntu/Debian), em testes | [giz-livre_1.17.2_all.deb](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.17.2/giz-livre_1.17.2_all.deb) · outro Linux (Fedora, Arch...): [giz-livre-1.17.2-linux-usuario.tar.gz](https://github.com/HeraldoAntunes/giz-livre/releases/download/v1.17.2/giz-livre-1.17.2-linux-usuario.tar.gz), que instala só para o seu usuário, sem pedir senha de administrador |
 
 Para instalar: extraia o zip inteiro (botão direito, "Extrair tudo") e abra o `GizLivre.exe` da pasta. Ele pergunta
@@ -74,7 +74,7 @@ programa é gratuito e não tem assinatura paga). Versões anteriores e a confer
 
    | Arquivo | Para quem |
    |---|---|
-   | **`Instalar-GizLivre-x.y.z.zip`** ⭐ | **quase todo mundo.** Extraia o zip inteiro e abra o `GizLivre.exe` da pasta: ele pergunta se instala, cria os atalhos e não pede senha de administrador |
+   | **`Instalar-GizLivre-x.y.z.zip`** ⭐ | **quase todo mundo.** Extraia o zip inteiro e abra o `GizLivre.exe` da pasta: ele pergunta se instala, mostra o andamento numa janela, cria os atalhos e não pede senha de administrador |
    | `GizLivre-x.y.z-portatil.zip` | quem quer levar num pendrive sem instalar: descompacte e abra `GizLivre.exe` |
    | Código-fonte | só para quem vai estudar ou modificar o programa |
 

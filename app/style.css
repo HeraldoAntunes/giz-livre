@@ -423,6 +423,13 @@ label.tb-line { flex-wrap: nowrap; align-items: flex-start; } label.tb-line inpu
 .presentbar:hover { opacity: 1; }
 .ib.dot i { width: 18px; height: 18px; border-radius: 50%; display: block; box-shadow: 0 0 0 2px #fff, 0 0 0 3.5px #6e6e6e; }
 #board.present .bar:not(.presentbar), #board.present .pagespanel { display: none !important; }
+/* F9: a barra da apresentação escondida; uma alça pequena embaixo, no meio (onde a barra estava), traz de volta */
+#board.present.barra-oculta .presentbar { display: none !important; }
+.pp-alca { display: none; position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); z-index: 8; width: 64px; height: 30px;
+  align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 12px 12px 0 0; background: rgba(255,255,255,.85);
+  color: #242424; border: 1px solid #b8b8b8; border-bottom: 0; box-shadow: 0 -1px 6px rgba(0,0,0,.22); opacity: .75; transition: opacity .2s; cursor: pointer; touch-action: manipulation; }
+.pp-alca:hover, .pp-alca:focus-visible { opacity: 1; }
+#board.present.barra-oculta .pp-alca { display: flex; }
 #board.clean .bar:not(.presentbar) { display: none !important; }
 .showbars { display: none; position: fixed; right: 12px; bottom: 12px; z-index: 8; min-height: 40px; padding: 8px 14px; border: 0; border-radius: 10px;
   background: rgba(255,255,255,.92); box-shadow: var(--shadow); font: 600 13px "Segoe UI", sans-serif; color: #242424; }
@@ -783,6 +790,14 @@ button:focus:not(:focus-visible) { outline: none; }
 .sb-ok { color: #107c10; }
 .sb-erro { color: #c50f1f; }
 .sb-espera { color: var(--muted); }
+/* F8: andamento da atualização no Sobre */
+.sb-andamento { margin-top: 8px; }
+.sb-andamento p { margin: 0 0 6px; }
+.sb-barra { position: relative; height: 6px; border-radius: 3px; background: #e6e6e6; overflow: hidden; margin-bottom: 8px; }
+.sb-barra > span { display: block; height: 100%; width: 0; background: #0f6cbd; transition: width .2s; }
+.sb-barra.sem-fim > span { width: 33%; animation: sb-passa 1.2s linear infinite; }
+@keyframes sb-passa { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (prefers-reduced-motion: reduce) { .sb-barra.sem-fim > span { animation: none; width: 100%; opacity: .35; } }
 .sb-notas { max-height: 160px; overflow: auto; margin: 6px 0; padding: 8px; background: #f5f5f5;
   border-radius: 8px; font-size: 13px; }
 .sb-notas p { margin: 0 0 4px; } .sb-notas ul { margin: 0; padding-left: 18px; } .sb-notas li { margin: 2px 0; }

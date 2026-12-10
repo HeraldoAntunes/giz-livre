@@ -10,6 +10,7 @@
 
 mod abertura;
 mod instalacao;
+mod instalando;
 
 use serde_json::Value;
 use std::io::Write;
@@ -594,10 +595,10 @@ fn main() {
         }
         // sem o programa ao lado (ou na pasta de instalação), este exe é o instalador: instala e abre a instalada
         if (!instalacao::programa_ao_lado() || instalacao::pasta_para_instalar()) && std::env::var_os("GIZ_PYTHON").is_none() {
+            // F8: com a janela de progresso na tela, ela só sai quando a lousa aparece (abrir_instalado)
             if let instalacao::Seguir::Abrir(exe) = instalacao::ao_abrir() {
-                let pasta = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-                if let Err(e) = Command::new(&exe).current_dir(pasta).spawn() {
-                    diario(&format!("instalado, mas não abriu sozinho: {e}"));
+                if !instalacao::abrir_instalado(&exe, &[]) {
+                    diario("instalado, mas não abriu sozinho");
                     avisar("O Giz Livre foi instalado, mas não abriu sozinho. Abra pelo atalho Giz Livre no menu Iniciar.");
                 }
             }

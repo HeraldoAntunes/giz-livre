@@ -6,6 +6,9 @@ const s = (body, vb = '0 0 24 24') =>
 
 export const ICON = {
   back: s('<path d="M15 5l-7 7 7 7"/>'),
+  // F9: ocultar a barra da apresentação (seta para baixo sobre a barra) e a alça que a traz de volta
+  barraBaixo: s('<path d="M7 8l5 5 5-5"/><path d="M5 18h14"/>'),
+  barraCima: s('<path d="M7 14l5-5 5 5"/>'),
   undo: s('<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/>'),
   redo: s('<path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/>'),
   more: s('<circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/>'),
