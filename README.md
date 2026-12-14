@@ -90,8 +90,22 @@ arquivo) com o `SHA256SUMS.txt` da mesma página. No Windows, abra o Prompt de C
 certutil -hashfile Instalar-GizLivre-x.y.z.zip SHA256
 ```
 
-**Pelo winget** (gerenciador de pacotes do Windows): o pedido no catálogo da Microsoft foi feito para uma versão antiga
-(1.12.1) e ainda está em análise. Por enquanto, não use; baixe pelo zip acima.
+### Instalar pelo winget
+
+O Giz Livre também está no winget, o gerenciador de pacotes do Windows. No Prompt de Comando ou no PowerShell, digite:
+
+```cmd
+winget install HeraldoAntunes.GizLivre
+```
+
+Para atualizar depois:
+
+```cmd
+winget upgrade HeraldoAntunes.GizLivre
+```
+
+A versão do winget pode chegar alguns dias depois da página de downloads, porque cada uma passa pela revisão da
+Microsoft. O zip da página de downloads continua valendo do mesmo jeito.
 
 ## Como é
 | Caderno A4 com plano cartesiano | Slides do PowerPoint anotados |
