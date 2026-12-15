@@ -1,3 +1,5 @@
+<p align="center"><b>Português</b> | <a href="README.en.md">English</a></p>
+
 <p align="center"><img src="app/icon.svg" alt="" width="120"></p>
 
 <h1 align="center">Giz Livre <img src="docs/img/bandeira-brasil.svg" alt="Brasil" title="Feito no Brasil" width="20" height="14"></h1>
@@ -29,6 +31,8 @@ folhas técnicas, fórmulas e ferramentas de professor. Livre, gratuita e sem in
   &nbsp;·&nbsp; <a href="docs/GUIA-DE-USO.md">Guia de uso</a>
   &nbsp;·&nbsp; <a href="#programas-livres-">Programas Livres</a>
 </p>
+
+<p align="center"><sub>Read in English: <a href="README.en.md">README.en.md</a>. A interface do programa ainda é só em português; a versão em inglês está em desenvolvimento.</sub></p>
 
 <p align="center"><img src="docs/img/capa.png" alt="Giz Livre: aula de movimento harmônico simples na lousa verde" width="820"></p>
 
