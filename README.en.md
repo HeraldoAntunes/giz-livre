@@ -364,21 +364,21 @@ third-party icons are those of the interface (Fluent UI System Icons, MIT), list
 Free, open-source programs made by a teacher for their own day-to-day needs: teaching, working with calculations and
 documents, and handling personal tasks. Each one works on its own, with no internet and no account.
 
-### 🧑‍🏫 For teaching
+### For teaching
 
 <table>
 <tr><td width="44"><img src="https://raw.githubusercontent.com/HeraldoAntunes/giz-livre/main/docs/img/icone.png" alt="" width="36"></td><td width="150"><b>Giz&nbsp;Livre</b></td><td><b>Digital whiteboard for teaching with a pen, touch or mouse · you are here</b></td><td><a href="https://github.com/HeraldoAntunes/giz-livre">GitHub</a>&nbsp;·&nbsp;<a href="https://github.com/HeraldoAntunes/giz-livre/releases/latest">Download</a></td></tr>
 <tr><td width="44"><img src="https://raw.githubusercontent.com/HeraldoAntunes/giz-na-tela/main/docs/img/icone.png" alt="" width="36"></td><td width="150"><b>Giz&nbsp;na&nbsp;Tela</b></td><td>Write on top of any program open on the computer</td><td><a href="https://github.com/HeraldoAntunes/giz-na-tela">GitHub</a>&nbsp;·&nbsp;<a href="https://github.com/HeraldoAntunes/giz-na-tela/releases/latest">Download</a></td></tr>
 </table>
 
-### 📐 For engineering and calculation
+### For engineering and calculation
 
 <table>
 <tr><td width="44"></td><td width="150"><b>MC&nbsp;Livre</b></td><td>Engineering calculation sheet: formulas with units, matrices, graphs and a PDF report</td><td><i>in&nbsp;progress</i></td></tr>
 <tr><td width="44"><img src="https://raw.githubusercontent.com/HeraldoAntunes/bancada-livre/main/src/assets/icone.svg" alt="" width="36"></td><td width="150"><b>Bancada&nbsp;Livre</b></td><td>Digital logic simulator: gates, 74xx ICs, flip-flops and truth table</td><td><a href="https://github.com/HeraldoAntunes/bancada-livre">GitHub</a>&nbsp;·&nbsp;<a href="https://github.com/HeraldoAntunes/bancada-livre/releases/latest">Download</a></td></tr>
 </table>
 
-### 🧰 Utilities
+### Utilities
 
 <table>
 <tr><td width="44"><img src="https://raw.githubusercontent.com/HeraldoAntunes/tarja-livre/main/docs/img/icone.svg" alt="" width="36"></td><td width="150"><b>Tarja&nbsp;Livre</b></td><td>Redact personal data in PDFs, in a way the redaction cannot be removed</td><td><a href="https://github.com/HeraldoAntunes/tarja-livre">GitHub</a>&nbsp;·&nbsp;<a href="https://github.com/HeraldoAntunes/tarja-livre/releases/latest">Download</a></td></tr>
