@@ -63,19 +63,32 @@ try {
   let alvo; for (let t = 0; t < 100 && !alvo; t++) { try { alvo = (await (await fetch(`http://127.0.0.1:${porta}/json/list`)).json()).find(x => x.type === 'page'); } catch { await espera(150); } }
   const ws = new WebSocket(alvo.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
   let n = 0; const pend = new Map(), erros = [], escolhas = [];
+  // T4 (10/12/2026): na bateria de 22/11 este teste ficou parado depois da M2 até estourar os 25 min, sem dizer onde.
+  // Cada pedido ao navegador não tinha prazo: qualquer um que ficasse sem resposta (aba que cai, caixa nativa, conexão
+  // perdida) parava tudo. Agora cada pedido tem 30 s e diz qual foi; a aba que cai ou a conexão que fecha encerram os
+  // pedidos na hora, dizendo isso; e o passo em andamento fica anotado com a hora.
+  let passoAtual = 'início';
+  const marcarPasso = nome => { passoAtual = nome; if (process.env.GIZ_PASSOS) console.log(`    [${new Date().toISOString().slice(11, 23)}] ${nome}`); };
+  const largarTudo = motivo => { for (const [id, f] of pend) f({ error: { message: motivo } }); pend.clear(); };
+  ws.onclose = () => largarTudo('a conexão com o navegador fechou');
   ws.onmessage = ev => { const m = JSON.parse(ev.data);
     if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); return; }
+    if (m.method === 'Inspector.targetCrashed') { erros.push('a aba do navegador caiu'); largarTudo('a aba do navegador caiu'); }
+    if (m.method === 'Page.javascriptDialogOpening') erros.push('caixa do navegador aberta: ' + m.params.type + ' ' + m.params.message);
     if (m.method === 'Page.fileChooserOpened') escolhas.push(m.params);
     if (m.method === 'Runtime.exceptionThrown') erros.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text); };
   const cdp = (method, params = {}) => { const id = ++n; ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((res, rej) => pend.set(id, m => m.error ? rej(new Error(method + ': ' + m.error.message)) : res(m.result))); };
+    return new Promise((res, rej) => {
+      const prazo = setTimeout(() => { if (pend.delete(id)) rej(new Error(`${method} sem resposta em 30 s (passo: ${passoAtual})`)); }, 30000);
+      pend.set(id, m => { clearTimeout(prazo); m.error ? rej(new Error(method + ': ' + m.error.message + ` (passo: ${passoAtual})`)) : res(m.result); });
+    }); };
   const avaliar = async e => { const r = await cdp('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error('página: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text)); return r.result?.value; };
   const ate = async (e, ms = 15000) => { const fim = Date.now() + ms; while (Date.now() < fim) { if (await avaliar(e).catch(() => false)) return true; await espera(100); } return false; };
   const tecla = async (key, code, vk, modifiers = 0) => { await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers }); };
   const tela = (w, h) => cdp('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
-  await cdp('Runtime.enable'); await cdp('Page.enable');
+  await cdp('Runtime.enable'); await cdp('Page.enable'); await cdp('Inspector.enable');
   await tela(1920, 1080);
   await entrarNoNavegador(cdp, BASE, token);
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('lousa.abas', '{"ocultas":[],"escolhido":true}'); localStorage.setItem('lousa.ajuda', '{"tourVisto":true}'); } catch {}
@@ -90,7 +103,15 @@ try {
   const mouse = (type, x, y) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   const arrastar = async (pts) => { await mouse('mousePressed', ...pts[0]); for (const p of pts.slice(1)) await mouse('mouseMoved', ...p); await mouse('mouseReleased', ...pts.at(-1)); };
   const EVID = pastaDeEvidencia('e2e_117_3');
-  const foto = async nome => writeFileSync(join(EVID, nome + '.png'), Buffer.from((await cdp('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  // T4: no Edge sem janela, a foto às vezes fica sem resposta (a página continua viva: responde, recebe quadros de
+  // animação, e a foto seguinte volta). A foto é só evidência: prazo de 8 s, uma nova tentativa e, sem ela, segue
+  const fotoUmaVez = () => Promise.race([cdp('Page.captureScreenshot', { format: 'png' }), espera(8000).then(() => null)]);
+  const foto = async nome => {
+    let r = await fotoUmaVez();
+    if (!r) { console.log(`    (a foto ${nome} ficou sem resposta em 8 s; nova tentativa)`); r = await fotoUmaVez(); }
+    if (r) writeFileSync(join(EVID, nome + '.png'), Buffer.from(r.data, 'base64'));
+    else console.log(`    (a foto ${nome} não saiu do navegador; o teste segue)`);
+  };
   const toastTxt = () => avaliar(`(() => { const t = document.getElementById('toast'); return t && !t.hidden ? t.textContent : ''; })()`);
 
   // ---------- B1 ----------
@@ -269,14 +290,17 @@ try {
   const oa = await esperaDisco(b => { const o = b.marcadores.filter(m => m.grupo === 'gA').sort((x, y) => x.ordem - y.ordem).map(m => m.id); return o[0] === 'e4' ? o : null; });
   conferir('arrastar pela alça leva "Gráfico" para o grupo, antes de "Exemplo 1"', oa && oa[0] === 'e4' && oa.includes('e1') && oa.includes('e2'), JSON.stringify(oa));
   conferir('cada mudança sobe a versão dos marcadores', disco('m1')._mkv > mkv1, `${mkv1} → ${disco('m1')._mkv}`);
+  marcarPasso('M2: mudar de lugar');
   // mudar de lugar: "Questão 4" (página 4) para a página 6
   await espera(600);
   await avaliar(`document.getElementById('pop').hidden = true`);
   await abreFitaVarios();
   await avaliar(`document.querySelector('#pop .mk-todos')?.click()`); await espera(900);
   await avaliar(`document.querySelector('#pop .mkl-linha[data-mk="q4"] .mk-mais').click()`); await espera(300);
+  marcarPasso('M2: foto do menu');
   await foto('menu-do-marcador');
   await avaliar(`[...document.querySelectorAll('#pop .menu button')].find(b => b.textContent.includes('Mudar de lugar')).click()`); await espera(300);
+  marcarPasso('M2: toque na página 6');
   const [px, py] = await naTela(640, 5 * passo + 360);
   const visivel = px > 100 && px < 1500 && py > 80 && py < 1000;
   if (!visivel) { await avaliar(`(() => { const S = window.__lousa.S; S.view = { zoom: S.view.zoom, x: S.view.x, y: 540 - (${5 * passo + 360}) * S.view.zoom }; })()`); await espera(300); }
@@ -286,6 +310,7 @@ try {
   conferir('"Mudar de lugar no quadro": o toque leva "Questão 4" para a página 6', q4 && Math.abs(q4.cy - (5 * passo + 360)) < 3, JSON.stringify(q4 || disco('m1').marcadores.find(x => x.id === 'q4')));
   conferir('o toque de mudar de lugar não desenha nada no quadro', (await avaliar('window.__lousa.S.items.length')) === 0);
 
+  marcarPasso('M3: apagar');
   // ---------- M3 ----------
   console.log('M3: Apagar com Desfazer, Mudar de lugar e Esc no arraste');
   await avaliar(`document.getElementById('pop').hidden = true`); await espera(300);
@@ -298,6 +323,7 @@ try {
   await avaliar(`[...document.querySelectorAll('#toast .toast-btn')].find(b => b.textContent === 'Desfazer').click()`);
   const e3 = await esperaDisco(b => b.marcadores.find(m => m.id === 'e3'));
   conferir('"Desfazer" traz o marcador de volta, com o mesmo nome e ponto', e3 && e3.nome === 'Exercício 3' && e3.cy === 2 * passo + 150 + 2 * 120, JSON.stringify(e3));
+  marcarPasso('M3: Esc no arraste');
   // Esc no meio do arraste: cancela só o arraste
   await espera(600);
   if (!(await avaliar(`!!document.querySelector('#pop:not([hidden]) .mkl-linha[data-mk="a1"]')`))) {
@@ -312,6 +338,7 @@ try {
   await mouse('mouseReleased', de2[0], para2[1]); await espera(1500);
   conferir('Esc no meio do arraste não grava nada', JSON.stringify(disco('m1').marcadores.map(m => [m.id, m.grupo || '', m.ordem])) === antesEsc && disco('m1')._mkv === mkvEsc);
   conferir('e a lista continua aberta', await avaliar(`!!document.querySelector('#pop:not([hidden]) .mk-lista2')`));
+  marcarPasso('M3: mudar de lugar e trocar de quadro');
   // Mudar de lugar e trocar de quadro: o toque no outro quadro não mexe no marcador
   await avaliar(`document.querySelector('#pop .mkl-linha[data-mk="a1"] .mk-mais').click()`); await espera(300);
   await avaliar(`[...document.querySelectorAll('#pop .menu button')].find(b => b.textContent.includes('Mudar de lugar')).click()`); await espera(300);
